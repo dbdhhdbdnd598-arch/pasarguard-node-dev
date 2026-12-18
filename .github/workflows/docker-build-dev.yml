@@ -117,6 +117,7 @@ jobs:
       - name: Publish them on the rolling "node-dev" release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
         run: |
           set -euo pipefail
           cat > dist/BUILD_INFO.txt <<EOF
@@ -135,5 +136,3 @@ jobs:
             --prerelease --latest=false \
             dist/pasarguard-node-linux-amd64.tar.gz dist/pasarguard-node-linux-amd64.tar.gz.sha256 \
             dist/pasarguard-node-linux-arm64.tar.gz dist/pasarguard-node-linux-arm64.tar.gz.sha256
-        env:
-          DIGEST: ${{ needs.build-and-push.outputs.digest }}
