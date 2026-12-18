@@ -21,8 +21,12 @@ private.
 
 ## Install with Docker
 
+The image is `ghcr.io/dbdhhdbdnd598-arch/pasarguard-node-dev:dev`. The package is private: sign in to GHCR with a
+token that can read it (`read:packages`) before pulling.
+
 ```
-ghcr.io/dbdhhdbdnd598-arch/pasarguard-node-dev:dev
+echo "$TOKEN" | docker login ghcr.io -u <github user> --password-stdin
+docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-node-dev:dev
 ```
 
 ## Files
