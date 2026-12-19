@@ -201,6 +201,13 @@ case " $apt_line " in
   *" openvpn "*) ok "apt install line includes openvpn" ;;
   *) fail "apt install line does not include openvpn: $apt_line" ;;
 esac
+
+# The installer fetches the build of its own branch, never the release `main` serves. The release is one
+# variable with a default, so the merged version switches it in one place.
+installer_release=$(sed -n 's/^VERSION="\${PG_NODE_VERSION:-\(.*\)}"$/\1/p' "$WORK/installer.sh")
+[ "$installer_release" = node-openvpn ] && ok "installer downloads from the node-openvpn release" || fail "installer release default is '$installer_release', expected node-openvpn"
+grep -q "/releases/download/node-openvpn/pasarguard-node-linux-" "$WORK/log" && ok "the download URL names the node-openvpn release" || fail "the download URL does not name the node-openvpn release"
+grep -q "/releases/download/node-dev/" "$WORK/log" && fail "the installer still downloads from node-dev" || ok "nothing was fetched from the node-dev release"
 rm -rf "$WORK"
 echo
 if [ "$FAILED" -eq 0 ]; then echo "ALL ASSERTIONS PASSED"; else echo "$FAILED ASSERTION(S) FAILED"; fi

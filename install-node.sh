@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # PasarGuard node installer.
 #
-# Installs a PasarGuard node (Xray + WireGuard + Telegram proxy) on a fresh Ubuntu/Debian server and prints a
+# Installs a PasarGuard node (Xray + WireGuard + Telegram proxy + OpenVPN) on a fresh Ubuntu/Debian server and prints a
 # PasarGuard connection string at the end. Paste it in the panel under Nodes > Add node > Paste connection string:
 # the node is then registered with its address, port, certificate fingerprint and API key already filled in.
 #
 # Works on a plain server and inside an unprivileged LXC/OpenVZ container: no Docker, no kernel modules.
 #
-#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-node.sh)"
+#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/openvpn/install-node.sh)"
 #
 # The connection string can be shown again later with:  pg-node connection-string
 
 set -euo pipefail
 
 REPO="${PG_NODE_REPO:-dbdhhdbdnd598-arch/pasarguard-node-dev}"
-VERSION="${PG_NODE_VERSION:-node-dev}"
+# The release this installer downloads is built from the branch that serves it.
+VERSION="${PG_NODE_VERSION:-node-openvpn}"
 SERVICE_PORT="${PG_NODE_SERVICE_PORT:-62050}"
 INSTALL_DIR=/usr/local/lib/pg-node
 ASSETS_DIR=/usr/local/share/pg-node
