@@ -1,10 +1,18 @@
 package openvpn
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
+	"time"
 )
 
 // validConfigJSON builds a config with one instance, overriding fields
@@ -18,12 +26,7 @@ func validConfigJSON(t *testing.T, mutate func(inst map[string]any, pki map[stri
 		"port":     1194,
 		"network":  "10.8.0.0/24",
 	}
-	pki := map[string]any{
-		"ca_cert":       testPEM("CERTIFICATE"),
-		"server_cert":   testPEM("CERTIFICATE"),
-		"server_key":    testPEM("PRIVATE KEY"),
-		"tls_crypt_key": testTLSCryptKey(),
-	}
+	pki := pkiMap(testPKI(t))
 	mutate(inst, pki)
 	raw, err := json.Marshal(map[string]any{"instances": []any{inst}, "pki": pki})
 	if err != nil {
@@ -32,6 +35,25 @@ func validConfigJSON(t *testing.T, mutate func(inst map[string]any, pki map[stri
 	return string(raw)
 }
 
+// testPKI is a real PKI: parseable CA and server certificates, an EC server
+// key and a well-formed tls-crypt key. Every test builds on it, so the
+// validator is exercised against what the panel really sends.
+func testPKI(t *testing.T) PKI {
+	t.Helper()
+	return realPKI(t, "EC PRIVATE KEY")
+}
+
+func pkiMap(pki PKI) map[string]any {
+	return map[string]any{
+		"ca_cert":       pki.CACert,
+		"server_cert":   pki.ServerCert,
+		"server_key":    pki.ServerKey,
+		"tls_crypt_key": pki.TLSCryptKey,
+	}
+}
+
+// testPEM is a well-formed PEM block whose contents are not a real
+// certificate or key: for the cases that must be refused.
 func testPEM(blockType string) string {
 	return "-----BEGIN " + blockType + "-----\nMIIBAgMBAAE=\n-----END " + blockType + "-----\n"
 }
@@ -43,9 +65,10 @@ func testTLSCryptKey() string {
 // configJSON assembles a config from raw instance JSON and a valid PKI.
 func configJSON(t *testing.T, instances ...string) string {
 	t.Helper()
+	pki := testPKI(t)
 	raw := `{"instances":[` + strings.Join(instances, ",") + `],"pki":{` +
-		`"ca_cert":` + mustQuote(testPEM("CERTIFICATE")) + `,"server_cert":` + mustQuote(testPEM("CERTIFICATE")) + `,` +
-		`"server_key":` + mustQuote(testPEM("PRIVATE KEY")) + `,"tls_crypt_key":` + mustQuote(testTLSCryptKey()) + `}}`
+		`"ca_cert":` + mustQuote(pki.CACert) + `,"server_cert":` + mustQuote(pki.ServerCert) + `,` +
+		`"server_key":` + mustQuote(pki.ServerKey) + `,"tls_crypt_key":` + mustQuote(pki.TLSCryptKey) + `}}`
 	if !json.Valid([]byte(raw)) {
 		t.Fatalf("test built invalid JSON: %s", raw)
 	}
@@ -268,5 +291,107 @@ func TestNewConfigRejectsTooManyInstances(t *testing.T) {
 	// Exactly the limit is accepted.
 	if _, err := NewConfig(configJSON(t, instances[:maxInstances]...)); err != nil {
 		t.Fatalf("%d instances rejected: %v", maxInstances, err)
+	}
+}
+
+// realPKI builds a PKI with a genuinely parseable CA and server certificate,
+// so the validator is checked against what the panel will really send. The
+// server key is returned in the given PEM encoding.
+func realPKI(t *testing.T, keyEncoding string) PKI {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, BasicConstraintsValid: true, IsCA: true}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "test-server"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var keyPEM []byte
+	switch keyEncoding {
+	case "EC PRIVATE KEY":
+		der, err := x509.MarshalECPrivateKey(serverKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+	case "PRIVATE KEY":
+		der, err := x509.MarshalPKCS8PrivateKey(serverKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	default:
+		t.Fatalf("unknown key encoding %q", keyEncoding)
+	}
+	pemBlock := func(der []byte) string {
+		return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	}
+	return PKI{CACert: pemBlock(caDER), ServerCert: pemBlock(serverDER), ServerKey: string(keyPEM), TLSCryptKey: testTLSCryptKey()}
+}
+
+func configJSONWithRealPKI(t *testing.T, pki PKI) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"instances": []any{map[string]any{"tag": "a", "protocol": "udp", "port": 1194, "network": "10.8.0.0/24"}},
+		"pki":       map[string]any{"ca_cert": pki.CACert, "server_cert": pki.ServerCert, "server_key": pki.ServerKey, "tls_crypt_key": pki.TLSCryptKey},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// The server key arrives in either standard private-key encoding, and the
+// certificates as real certificates.
+func TestNewConfigAcceptsRealPKIInBothKeyEncodings(t *testing.T) {
+	for _, encoding := range []string{"EC PRIVATE KEY", "PRIVATE KEY"} {
+		t.Run(encoding, func(t *testing.T) {
+			if _, err := NewConfig(configJSONWithRealPKI(t, realPKI(t, encoding))); err != nil {
+				t.Fatalf("NewConfig rejected a real %s server key: %v", encoding, err)
+			}
+		})
+	}
+}
+
+func TestNewConfigRejectsAMalformedRealPKI(t *testing.T) {
+	pki := realPKI(t, "EC PRIVATE KEY")
+	cases := map[string]func(p *PKI){
+		"certificate as server key": func(p *PKI) { p.ServerKey = p.ServerCert },
+		"garbage after the key":     func(p *PKI) { p.ServerKey += "\n stray" },
+		"key block is not a key": func(p *PKI) {
+			p.ServerKey = string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: []byte("not a key")}))
+		},
+		"ca is not a certificate": func(p *PKI) {
+			p.CACert = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not a cert")}))
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			bad := pki
+			mutate(&bad)
+			if _, err := NewConfig(configJSONWithRealPKI(t, bad)); err == nil {
+				t.Fatalf("NewConfig accepted %s", name)
+			}
+		})
 	}
 }

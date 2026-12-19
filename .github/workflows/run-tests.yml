@@ -65,4 +65,5 @@ jobs:
         run: sudo -E make test-integration-wireguard
 
       - name: Run OpenVPN integration tests
-        run: sudo -E OPENVPN_BIN=/usr/sbin/openvpn make test-integration-openvpn
+        # sudo on this runner ignores -E; the variable is passed through sudo's own env list instead
+        run: sudo OPENVPN_BIN=/usr/sbin/openvpn make test-integration-openvpn

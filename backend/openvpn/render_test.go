@@ -13,16 +13,24 @@ const (
 
 func renderDefault(t *testing.T) string {
 	t.Helper()
+	_, rendered := renderDefaultWithPKI(t)
+	return rendered
+}
+
+// renderDefaultWithPKI renders the default instance and returns the PKI it
+// was rendered with, so a test can compare against exactly that.
+func renderDefaultWithPKI(t *testing.T) (PKI, string) {
+	t.Helper()
 	cfg := mustConfig(t, validConfigJSON(t, func(map[string]any, map[string]any) {}))
 	rendered, err := RenderInstance(cfg.Instances[0], cfg.PKI, testSocketPath, testPasswordFile)
 	if err != nil {
 		t.Fatalf("RenderInstance: %v", err)
 	}
-	return rendered
+	return cfg.PKI, rendered
 }
 
 func TestRenderedConfigHasLine(t *testing.T) {
-	rendered := renderDefault(t)
+	pki, rendered := renderDefaultWithPKI(t)
 	for _, want := range []string{
 		"proto udp\n",
 		"port 1194\n",
@@ -38,9 +46,9 @@ func TestRenderedConfigHasLine(t *testing.T) {
 		"verify-client-cert none\n",
 		"username-as-common-name\n",
 		"verb 3\n",
-		"<ca>\n" + testPEM("CERTIFICATE") + "</ca>\n",
-		"<cert>\n" + testPEM("CERTIFICATE") + "</cert>\n",
-		"<key>\n" + testPEM("PRIVATE KEY") + "</key>\n",
+		"<ca>\n" + pki.CACert + "</ca>\n",
+		"<cert>\n" + pki.ServerCert + "</cert>\n",
+		"<key>\n" + pki.ServerKey + "</key>\n",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("rendered config lacks %q:\n%s", want, rendered)
@@ -153,7 +161,7 @@ func TestRenderedConfigEmbedsEveryPKIBlockInline(t *testing.T) {
 			t.Errorf("%q appears %d times, want 1:\n%s", directive, strings.Count(rendered, directive), rendered)
 		}
 	}
-	if !strings.Contains(rendered, "<tls-crypt>\n"+testTLSCryptKey()+"</tls-crypt>\n") {
+	if !strings.Contains(rendered, "<tls-crypt>\n"+testPKI(t).TLSCryptKey+"</tls-crypt>\n") {
 		t.Errorf("tls-crypt key is not embedded inline:\n%s", rendered)
 	}
 	if strings.Count(rendered, "-----BEGIN") != 4 {

@@ -2,6 +2,7 @@ package openvpn
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -268,29 +269,75 @@ func parseKeepalive(value string) (interval, timeout int, err error) {
 }
 
 func validatePKI(pki PKI) error {
-	if err := validatePEMField(pki.CACert, "CERTIFICATE", errCACert); err != nil {
+	if err := validateCertificate(pki.CACert, errCACert); err != nil {
 		return err
 	}
-	if err := validatePEMField(pki.ServerCert, "CERTIFICATE", errServerCert); err != nil {
+	if err := validateCertificate(pki.ServerCert, errServerCert); err != nil {
 		return err
 	}
-	if err := validatePEMField(pki.ServerKey, "PRIVATE KEY", errServerKey); err != nil {
+	if err := validatePrivateKey(pki.ServerKey, errServerKey); err != nil {
 		return err
 	}
-	return validatePEMField(pki.TLSCryptKey, "OpenVPN Static key V1", errTLSCryptKey)
+	return validateTLSCryptKey(pki.TLSCryptKey, errTLSCryptKey)
 }
 
-// validatePEMField requires exactly one PEM block of the given type and
-// nothing else. The renderer embeds the block inside an inline directive such
-// as <cert>...</cert>, which ends at the first closing tag: a second block or
-// any trailing text would be read as config directives.
-func validatePEMField(value, blockType string, err error) error {
+// singlePEMBlock requires exactly one PEM block and nothing else: the
+// renderer embeds the block inside an inline directive such as
+// <cert>...</cert>, which ends at the first closing tag, so a second block
+// or any trailing text would be read as config directives.
+func singlePEMBlock(value string) (*pem.Block, error) {
 	rest := []byte(strings.TrimSpace(value))
 	block, rest := pem.Decode(rest)
-	if block == nil || block.Type != blockType {
-		return err
+	if block == nil {
+		return nil, errors.New("no PEM block")
 	}
 	if len(bytes.TrimSpace(rest)) != 0 {
+		return nil, errors.New("more than one PEM block or trailing text")
+	}
+	return block, nil
+}
+
+// validateCertificate requires one PEM block that parses as an X.509
+// certificate.
+func validateCertificate(value string, err error) error {
+	block, e := singlePEMBlock(value)
+	if e != nil || block.Type != "CERTIFICATE" {
+		return err
+	}
+	if _, e := x509.ParseCertificate(block.Bytes); e != nil {
+		return err
+	}
+	return nil
+}
+
+// validatePrivateKey requires one PEM block that parses as a private key,
+// in either standard encoding: PKCS#8 ("PRIVATE KEY") or SEC1 for an EC key
+// ("EC PRIVATE KEY"). Both are PEM labels openssl writes for a key, and
+// OpenVPN loads both.
+func validatePrivateKey(value string, err error) error {
+	block, e := singlePEMBlock(value)
+	if e != nil {
+		return err
+	}
+	switch block.Type {
+	case "PRIVATE KEY":
+		_, e = x509.ParsePKCS8PrivateKey(block.Bytes)
+	case "EC PRIVATE KEY":
+		_, e = x509.ParseECPrivateKey(block.Bytes)
+	default:
+		return err
+	}
+	if e != nil {
+		return err
+	}
+	return nil
+}
+
+// validateTLSCryptKey requires one OpenVPN Static key V1 block. The format
+// is OpenVPN's own, not X.509, so the label is what identifies it.
+func validateTLSCryptKey(value string, err error) error {
+	block, e := singlePEMBlock(value)
+	if e != nil || block.Type != "OpenVPN Static key V1" {
 		return err
 	}
 	return nil
