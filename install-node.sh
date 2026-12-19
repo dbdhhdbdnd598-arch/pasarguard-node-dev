@@ -118,7 +118,8 @@ address=$(curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)
 pin=$(openssl x509 -in "$(setting SSL_CERT_FILE)" -outform DER | openssl dgst -sha256 | awk '{print tolower($NF)}')
 port=$(setting SERVICE_PORT); port=${port:-62050}
 protocol=$(setting SERVICE_PROTOCOL); protocol=${protocol:-grpc}
-printf '%s\n' "$(setting API_KEY)" | python3 -I /usr/local/lib/pg-node/connection-string.py "$address" "$protocol" "$port" 62051 "$pin"
+api_port=$(setting API_PORT); api_port=${api_port:-62051}
+printf '%s\n' "$(setting API_KEY)" | python3 -I /usr/local/lib/pg-node/connection-string.py "$address" "$protocol" "$port" "$api_port" "$pin"
 EOF
   chmod 755 "$CLI"
 }
@@ -135,6 +136,7 @@ configure_service() {
   fi
   api_key=$(cat /proc/sys/kernel/random/uuid)
   if [ -f "$ENV_FILE" ]; then api_key=$(node_setting API_KEY); fi
+  install -d -m 755 "$(dirname "$ENV_FILE")"
   umask 077
   cat > "$ENV_FILE" <<EOF
 SERVICE_PORT=$SERVICE_PORT
