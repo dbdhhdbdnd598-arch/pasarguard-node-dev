@@ -169,6 +169,13 @@ PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=$DATA_DIR
 ReadOnlyPaths=$INSTALL_DIR $ASSETS_DIR
+# The backends configure the network themselves: WireGuard through wgctrl, ip and nft; OpenVPN the same
+# plus the tun device. Running as root is not enough under NoNewPrivileges, so the one capability they
+# need is granted explicitly and nothing else is. NET_BIND_SERVICE is kept because Xray listens on
+# whatever ports the panel gives its inbounds, 80 and 443 included.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+DeviceAllow=/dev/net/tun rw
 
 [Install]
 WantedBy=multi-user.target

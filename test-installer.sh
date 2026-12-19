@@ -79,7 +79,8 @@ sed \
 # an absolute path must be in this allowlist of harmless ones. If a substitution is ever dropped, the copy must not
 # run rather than write into the real system.
 #    /dev/null, /proc/sys/kernel/random/uuid   read-only, no side effect
-ALLOWED='^(/dev/null|/proc/sys/kernel/random/uuid)$'
+#    /dev/net/tun   only named in the unit's DeviceAllow, for systemd; never opened here
+ALLOWED='^(/dev/null|/proc/sys/kernel/random/uuid|/dev/net/tun)$'
 # "https://host/..." yields the token "//host/...": a URL, never a file path. "-subj /CN=x" and sed's "s#…#…#p" likewise.
 not_a_path='^(//|/CN|/p$|/$)'
 leaks=$(grep -vE '^\s*#' "$WORK/installer.sh" | grep -oE '(^|[^A-Za-z0-9_$/{])/[A-Za-z0-9_./-]+' | sed -E 's/^[^/]*//' | sed -E 's#/$##' | grep -vE "^$ROOT" | grep -vE "$not_a_path" | grep -vE "$ALLOWED" | sort -u)
@@ -118,7 +119,40 @@ done
   [ "$(grep -c '^API_KEY=' "$ENVF")" = 1 ] || fail "API_KEY appears more than once in the env file"
 }
 
-[ -f "$ROOT/etc/systemd/system/pg-node.service" ] && ok "service unit written" || fail "service unit not written"
+UNIT=$ROOT/etc/systemd/system/pg-node.service
+[ -f "$UNIT" ] && ok "service unit written" || fail "service unit not written"
+
+# The node runs as root under NoNewPrivileges, so it only has what the unit grants explicitly.
+# WireGuard (wgctrl over netlink, ip, nft) needs NET_ADMIN; OpenVPN needs NET_ADMIN and /dev/net/tun.
+setting() { sed -n "s/^$1=//p" "$UNIT" 2>/dev/null; }
+case " $(setting AmbientCapabilities) " in
+  *" CAP_NET_ADMIN "*) ok "unit grants CAP_NET_ADMIN (WireGuard and OpenVPN)" ;;
+  *) fail "unit does not grant CAP_NET_ADMIN: AmbientCapabilities=$(setting AmbientCapabilities)" ;;
+esac
+# Nothing opens a raw socket, so NET_RAW is not granted; the bounding set may not be wider than the grant.
+bounding=$(setting CapabilityBoundingSet)
+case " $bounding " in
+  *" CAP_NET_RAW "*|*" CAP_SYS_ADMIN "*) fail "unit grants a capability no backend needs: $bounding" ;;
+  *) ok "bounding set holds only what the backends need: $bounding" ;;
+esac
+[ "$(setting AmbientCapabilities)" = "$bounding" ] && ok "ambient grant and bounding set are the same set" || fail "ambient grant '$(setting AmbientCapabilities)' differs from bounding set '$bounding'"
+[ "$(setting DeviceAllow)" = "/dev/net/tun rw" ] && ok "unit allows /dev/net/tun (OpenVPN)" || fail "unit does not allow /dev/net/tun: DeviceAllow=$(setting DeviceAllow)"
+[ "$(setting NoNewPrivileges)" = true ] && ok "unit keeps NoNewPrivileges" || fail "unit lost NoNewPrivileges"
+[ "$(setting PrivateTmp)" = true ] && ok "unit keeps PrivateTmp" || fail "unit lost PrivateTmp"
+[ "$(setting ProtectSystem)" = strict ] && ok "unit keeps ProtectSystem=strict" || fail "unit lost ProtectSystem=strict"
+
+# Every path the unit makes writable must exist once the installer is done: systemd refuses to start a
+# service whose ReadWritePaths entry is missing, and the sandbox copy must leave nothing behind elsewhere.
+rwpaths=$(sed -n 's/^ReadWritePaths=//p' "$UNIT" 2>/dev/null)
+[ -n "$rwpaths" ] || fail "unit has no ReadWritePaths"
+missing=0
+for p in $rwpaths; do
+  if [ -d "$p" ]; then ok "ReadWritePaths entry exists: $p"; else fail "ReadWritePaths entry is not a directory after the install: $p"; fi
+done
+# OpenVPN's management socket and runtime files live under the generated-config path, so it must be
+# inside a directory the unit makes writable.
+grep -q "^GENERATED_CONFIG_PATH=$ROOT/var/lib/pg-node/generated$" "$ENVF" && ok "generated-config path points into the writable data directory" || fail "GENERATED_CONFIG_PATH is not under the data directory"
+
 grep -q "daemon-reload" "$WORK/log" && ok "systemd reloaded" || fail "systemd not reloaded"
 grep -q "enable pg-node" "$WORK/log" && ok "service enabled" || fail "service not enabled"
 grep -q "restart pg-node" "$WORK/log" && ok "service restarted (stub)" || fail "service not restarted"
