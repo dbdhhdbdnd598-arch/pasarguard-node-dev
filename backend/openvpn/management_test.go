@@ -134,12 +134,15 @@ func (f *fakeManagement) handle(conn net.Conn) {
 	}
 }
 
-// push sends a real-time notification line to every connected client.
+// push sends a real-time notification line to every connected client. The
+// writes happen outside the lock: a slow client must not stall the server's
+// own command handling.
 func (f *fakeManagement) push(lines ...string) {
 	f.t.Helper()
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, conn := range f.conns {
+	conns := append([]net.Conn(nil), f.conns...)
+	f.mu.Unlock()
+	for _, conn := range conns {
 		for _, line := range lines {
 			fmt.Fprintln(conn, line)
 		}

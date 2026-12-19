@@ -19,6 +19,7 @@ type Config struct {
 	NodeHost                    string
 	XrayExecutablePath          string
 	TelemtExecutablePath        string
+	OpenVPNExecutablePath       string
 	XrayAssetsPath              string
 	SslCertFile                 string
 	SslKeyFile                  string
@@ -51,6 +52,7 @@ func Load() (*Config, error) {
 		ServicePort:                 GetEnvAsInt("SERVICE_PORT", 62050),
 		XrayExecutablePath:          GetEnv("XRAY_EXECUTABLE_PATH", "/usr/local/bin/xray"),
 		TelemtExecutablePath:        GetEnv("TELEMT_EXECUTABLE_PATH", "/usr/local/bin/telemt"),
+		OpenVPNExecutablePath:       GetEnv("OPENVPN_EXECUTABLE_PATH", "/usr/sbin/openvpn"),
 		XrayAssetsPath:              GetEnv("XRAY_ASSETS_PATH", "/usr/local/share/xray"),
 		SslCertFile:                 GetEnv("SSL_CERT_FILE", "/var/lib/pg-node/certs/ssl_cert.pem"),
 		SslKeyFile:                  GetEnv("SSL_KEY_FILE", "/var/lib/pg-node/certs/ssl_key.pem"),

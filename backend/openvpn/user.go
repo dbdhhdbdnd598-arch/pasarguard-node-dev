@@ -159,3 +159,26 @@ func credentialFromUser(user *common.User) (credential, string, error) {
 func logSkippedUser(email string, err error) {
 	log.Printf("openvpn: skipping user %q: %v", email, err)
 }
+
+// snapshot is a copy of the credential set.
+func (s *authStore) snapshot() map[string]credential {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]credential, len(s.users))
+	for k, v := range s.users {
+		out[k] = v
+	}
+	return out
+}
+
+// usernameOf is the OpenVPN username a panel user currently holds, or "".
+func (s *authStore) usernameOf(email string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for username, c := range s.users {
+		if c.email == email {
+			return username
+		}
+	}
+	return ""
+}

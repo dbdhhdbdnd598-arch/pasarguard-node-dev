@@ -157,3 +157,22 @@ func TestForwardCommandForChain(t *testing.T) {
 		t.Fatalf("delete command = %q", strings.Join(del, " "))
 	}
 }
+
+func TestParseDefaultInterface(t *testing.T) {
+	const procNetRoute = `Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+eth0	00000000	0101A8C0	0003	0	0	100	00000000	0	0	0
+eth0	0001A8C0	00000000	0001	0	0	100	00FFFFFF	0	0	0
+wg0	0000AC0A	00000000	0001	0	0	0	00FFFFFF	0	0	0
+`
+	iface, ok := parseDefaultInterface([]byte(procNetRoute))
+	if !ok || iface != "eth0" {
+		t.Fatalf("default interface = %q, %v; want eth0", iface, ok)
+	}
+	// A table with no default route names no interface.
+	if iface, ok := parseDefaultInterface([]byte("Iface\tDestination\nlo\t0000FE00\t")); ok || iface != "" {
+		t.Fatalf("a non-default row produced an interface %q", iface)
+	}
+	if _, ok := parseDefaultInterface([]byte("")); ok {
+		t.Fatal("an empty table produced an interface")
+	}
+}

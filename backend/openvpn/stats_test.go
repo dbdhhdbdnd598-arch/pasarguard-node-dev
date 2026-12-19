@@ -8,10 +8,6 @@ import (
 	"github.com/pasarguard/node/common"
 )
 
-// statsLink is the Link of every user stat: the panel reads it as the
-// inbound the traffic belongs to.
-const statsLink = "openvpn"
-
 // wiredStats returns a pkg/stats tracker fed from one management client the
 // way the backend wires them, without an OpenVPN process.
 func wiredStats(t *testing.T, f *fakeManagement) (*statsSampler, *managementClient) {

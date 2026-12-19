@@ -59,11 +59,15 @@ type refusedError struct{ reply string }
 func (e *refusedError) Error() string { return e.reply }
 
 // command is one request handed to the connection goroutine, which resolves
-// result with the command's reply lines or its error.
+// result with the command's reply lines or its error. disconnectRevoked is
+// a request of a different kind: the goroutine ends every session whose
+// username authorized no longer accepts, using the session state only it
+// holds, and resolves when the kills are written.
 type command struct {
-	text   string
-	lines  []string // reply lines received so far
-	result chan commandResult
+	text              string
+	lines             []string // reply lines received so far
+	disconnectRevoked func(username string) bool
+	result            chan commandResult
 }
 
 type commandResult struct {
@@ -123,10 +127,13 @@ type managementClient struct {
 	online     map[string]*session // among them, reached ESTABLISHED
 
 	mu sync.Mutex
-	// conn and commands are set together while a connection is up; commands
-	// is served by run. connected is what Connected reports.
+	// conn, commands and gone describe the current connection and are set
+	// together while one is up. run serves commands; gone is closed when
+	// run stops serving it, so a request waiting to hand over a command
+	// gives up at once rather than waiting for a goroutine that has moved on.
 	conn        net.Conn
 	commands    chan *command
+	gone        chan struct{}
 	connected   bool
 	connectedAt time.Time
 	totals      map[string]traffic // traffic of finished sessions, per email
@@ -342,16 +349,32 @@ func (m *managementClient) awaitAcknowledgement(reader *bufio.Reader) error {
 func (m *managementClient) serve(conn net.Conn, lines <-chan string) {
 	defer conn.Close()
 	commands := make(chan *command)
+	gone := make(chan struct{})
 	m.locked(func() {
 		m.conn = conn
 		m.commands = commands
+		m.gone = gone
 	})
+	defer func() {
+		m.locked(func() {
+			m.commands = nil
+			m.gone = nil
+			m.conn = nil
+		})
+		// Anything still waiting to hand a command to this connection stops
+		// waiting now.
+		close(gone)
+	}()
 
 	for {
 		select {
 		case <-m.stop:
 			return
 		case cmd := <-commands:
+			if cmd.disconnectRevoked != nil {
+				m.killUnauthorized(conn, cmd)
+				continue
+			}
 			m.writeCommand(conn, cmd)
 		case line, ok := <-lines:
 			if !ok {
@@ -372,6 +395,35 @@ func (m *managementClient) writeCommand(conn net.Conn, cmd *command) {
 		m.pending = nil
 		cmd.result <- commandResult{err: fmt.Errorf("send %q: %w", firstLine(cmd.text), err)}
 	}
+}
+
+// killUnauthorized ends every session whose username authorized no longer
+// accepts. Only run calls it: it reads the session maps and writes to the
+// socket. A kill that OpenVPN refuses (the session already ended) is not an
+// error. The authentication path reads the live store anyway, so a session
+// a kill misses is refused at its next renegotiation.
+func (m *managementClient) killUnauthorized(conn net.Conn, cmd *command) {
+	type victim struct{ cid, username string }
+	var victims []victim
+	m.locked(func() {
+		for cid, s := range m.identified {
+			if !cmd.disconnectRevoked(s.username) {
+				victims = append(victims, victim{cid, s.username})
+			}
+		}
+	})
+	for _, v := range victims {
+		log.Printf("openvpn[%s]: disconnecting cid=%s: user %q was removed", m.tag, v.cid, v.username)
+		fmt.Fprintf(conn, "client-kill %s\n", v.cid)
+	}
+	cmd.result <- commandResult{}
+}
+
+// KillUnauthorized hands such a request to the connection goroutine and
+// waits for the kills to be written, or ctx.
+func (m *managementClient) KillUnauthorized(ctx context.Context, authorized func(username string) bool) error {
+	_, err := m.request(ctx, "", authorized)
+	return err
 }
 
 func firstLine(s string) string { return strings.SplitN(s, "\n", 2)[0] }
@@ -573,6 +625,7 @@ func (m *managementClient) forgetConnection() {
 			m.conn = nil
 		}
 		m.commands = nil
+		m.gone = nil
 		m.connected = false
 		for _, s := range m.identified {
 			m.finish(s)
@@ -639,7 +692,7 @@ func (m *managementClient) Close() {
 // KillContext disconnects the session with the given cid, waiting for
 // OpenVPN's reply or ctx.
 func (m *managementClient) KillContext(ctx context.Context, cid string) error {
-	_, err := m.request(ctx, fmt.Sprintf("client-kill %s", cid))
+	_, err := m.request(ctx, fmt.Sprintf("client-kill %s", cid), nil)
 	return err
 }
 
@@ -651,19 +704,21 @@ func (m *managementClient) Kill(cid string) error {
 
 // request hands a command to run and waits for its reply. One command is in
 // flight at a time.
-func (m *managementClient) request(ctx context.Context, text string) ([]string, error) {
+func (m *managementClient) request(ctx context.Context, text string, authorized func(string) bool) ([]string, error) {
 	// The command channel is captured under the lock so a request never
 	// goes to a connection that is being replaced.
 	m.mu.Lock()
-	commands := m.commands
+	commands, gone := m.commands, m.gone
 	m.mu.Unlock()
 	if commands == nil {
 		return nil, errNotConnected
 	}
 
-	cmd := &command{text: text, result: make(chan commandResult, 1)}
+	cmd := &command{text: text, disconnectRevoked: authorized, result: make(chan commandResult, 1)}
 	select {
 	case commands <- cmd:
+	case <-gone:
+		return nil, errNotConnected
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-m.stop:
@@ -672,6 +727,8 @@ func (m *managementClient) request(ctx context.Context, text string) ([]string, 
 	select {
 	case res := <-cmd.result:
 		return res.lines, res.err
+	case <-gone:
+		return nil, errConnectionLost
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-m.stop:

@@ -7,6 +7,10 @@ import (
 	"github.com/pasarguard/node/pkg/stats"
 )
 
+// statsLink is the Link of every user stat: the panel reads it as the
+// inbound the traffic belongs to.
+const statsLink = "openvpn"
+
 // statsSampler feeds the traffic the management client accounted into the
 // shared stats tracker, which turns cumulative counters into the deltas each
 // poll reports and keeps a removed user's traffic until it was reported.
