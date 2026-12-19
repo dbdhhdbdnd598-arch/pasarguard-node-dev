@@ -41,26 +41,67 @@ keep_our_image() {
   [ -z "$changed" ] || printf '%s\n' "$changed"
 }
 
+# Point the compose file at our image and start the panel on it.
+switch_to_ours() {
+  local changed; changed=$(keep_our_image)
+  [ -n "$changed" ] || return 0
+  printf '\033[1;34m[pasarguard]\033[0m panel image set to %s (services:%s)\n' "$PANEL_IMAGE" "$changed"
+  if command -v docker >/dev/null 2>&1; then
+    (cd "$(dirname "$COMPOSE_FILE")" && docker compose -f "$COMPOSE_FILE" -p pasarguard up -d --remove-orphans) \
+      || printf '\033[1;33m[pasarguard]\033[0m could not start the panel on the new image; run: cd %s && docker compose up -d\n' "$(dirname "$COMPOSE_FILE")"
+  fi
+}
+
+# Start a watcher in the background for `install`: the official installer ends by following the panel's logs
+# until Ctrl-C, so this script must not wait for it to finish before switching the image. The watcher waits for
+# the compose file and a running panel container, then points the panel at our image and restarts it on that.
+start_install_watcher() {
+  (
+    set -u
+    n=0
+    while [ "$n" -lt 720 ]; do
+      if [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^pasarguard-pasarguard-1$'; then
+        sleep 20   # let the stock panel finish its migrations first
+        switch_to_ours
+        break
+      fi
+      sleep 5
+      n=$((n + 1))
+    done
+  ) >/dev/null 2>&1 </dev/null &
+  watcher=$!
+}
+
+watcher=
+case "${1:-}" in
+  install) start_install_watcher ;;
+esac
+
+# Ctrl-C while the official installer follows the logs, or a closed terminal, must not leave the stock command
+# in place: put this one back on the way out, whatever ends the run.
+restore_ourself() {
+  if [ -f "$SELF" ] && ! grep -q 'keep_our_image' "$INSTALL_AT" 2>/dev/null; then
+    install -m 755 "$SELF" "$INSTALL_AT"
+  fi
+}
+trap restore_ourself EXIT INT TERM HUP
+
 set +e
 "$OFFICIAL" "$@"
 rc=$?
 set -e
 
 case "${1:-}" in
-  install | update | restore)
-    if [ "$rc" -eq 0 ]; then
-      changed=$(keep_our_image)
-      if [ -n "$changed" ]; then
-        printf '\033[1;34m[pasarguard]\033[0m panel image set to %s (services:%s)\n' "$PANEL_IMAGE" "$changed"
-        if command -v docker >/dev/null 2>&1; then
-          (cd "$(dirname "$COMPOSE_FILE")" && docker compose -f "$COMPOSE_FILE" -p pasarguard up -d --remove-orphans) \
-            || printf '\033[1;33m[pasarguard]\033[0m could not start the panel on the new image; run: cd %s && docker compose up -d\n' "$(dirname "$COMPOSE_FILE")"
-        fi
-      fi
+  install)
+    # the watcher has done the switch by now if the panel came up; if Ctrl-C came earlier, do it here
+    if [ "$watcher" ] && kill -0 "$watcher" 2>/dev/null; then
+      kill "$watcher" 2>/dev/null
+      switch_to_ours
     fi
-    # The official install and update replace this command with the stock one. Put it back.
-    if [ -f "$SELF" ] && ! grep -q 'keep_our_image' "$INSTALL_AT" 2>/dev/null; then
-      install -m 755 "$SELF" "$INSTALL_AT"
+    ;;
+  update | restore)
+    if [ "$rc" -eq 0 ]; then
+      switch_to_ours
     fi
     ;;
 esac
