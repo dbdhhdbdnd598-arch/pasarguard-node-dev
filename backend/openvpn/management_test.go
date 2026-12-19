@@ -3,6 +3,7 @@ package openvpn
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -737,5 +738,73 @@ func TestAuthStoreAuthenticateReturnsLimit(t *testing.T) {
 	_, limit, ok := store.authenticate("d", "p")
 	if !ok || limit != 3 {
 		t.Fatalf("limit = %d ok=%v, want 3 true", limit, ok)
+	}
+}
+
+// A real OpenVPN creates its management socket some time after the process
+// starts, so the first dials find nothing. That must not fail Connect: it
+// keeps trying until the socket appears, within ctx.
+func TestConnectWaitsForASocketThatAppearsLate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "late.sock")
+	// Nothing listens yet.
+	c := newManagementClient("late", path, "pw", nil, managementBackoff{initial: 5 * time.Millisecond, max: 20 * time.Millisecond})
+	t.Cleanup(c.Close)
+
+	connected := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() { connected <- c.Connect(ctx) }()
+
+	// Still nothing after several retry intervals.
+	time.Sleep(60 * time.Millisecond)
+	select {
+	case err := <-connected:
+		t.Fatalf("Connect returned %v while the socket did not exist yet", err)
+	default:
+	}
+
+	// The socket appears, as it does when the process finishes starting.
+	f := &fakeManagement{t: t, path: path, password: "pw"}
+	f.start(t)
+	t.Cleanup(f.close)
+
+	select {
+	case err := <-connected:
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Connect did not return once the socket appeared")
+	}
+	if !c.Connected() {
+		t.Fatal("not connected after the socket appeared")
+	}
+}
+
+// When the socket never appears, Connect ends with ctx's error rather than
+// hanging, and the client still reports closed once Close is called.
+func TestConnectEndsWithTheContextWhenTheSocketNeverAppears(t *testing.T) {
+	c := newManagementClient("never", filepath.Join(t.TempDir(), "nope.sock"), "pw", nil, managementBackoff{5 * time.Millisecond, 20 * time.Millisecond})
+	t.Cleanup(c.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	err := c.Connect(ctx)
+	if err == nil {
+		t.Fatal("Connect succeeded with no socket")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Connect error = %v, want the context's deadline", err)
+	}
+	if elapsed := time.Since(begin); elapsed < 100*time.Millisecond {
+		t.Fatalf("Connect gave up after %s, before the context ended", elapsed)
+	}
+	if c.Connected() {
+		t.Fatal("reports connected with no socket")
+	}
+	if c.dialAttempts() < 2 {
+		t.Fatalf("%d dial attempts; Connect did not keep retrying until the context ended", c.dialAttempts())
 	}
 }

@@ -164,8 +164,10 @@ func newManagementClient(tag, socketPath, password string, auth authenticateFunc
 }
 
 // Connect starts the client and returns once the management interface is
-// attached, or when ctx ends. Either way the client then keeps the
-// connection up on its own, until Close.
+// attached, or when ctx ends. A socket that is not there yet is not a
+// failure: OpenVPN creates it some time after the process starts, so the
+// first attempts are retried like any other. Either way the client then
+// keeps the connection up on its own, until Close.
 func (m *managementClient) Connect(ctx context.Context) error {
 	ready := make(chan error, 1)
 	go m.run(ready)
@@ -180,22 +182,25 @@ func (m *managementClient) Connect(ctx context.Context) error {
 	}
 }
 
-// run owns the connection until Close. It reports the outcome of the first
-// connection attempt on ready, then reconnects for as long as it takes.
+// run owns the connection until Close. It reports on ready once, when the
+// interface is first attached (nil) or when the client is closed before
+// that (an error), then reconnects for as long as it takes.
 func (m *managementClient) run(ready chan<- error) {
 	defer close(m.done)
 	backoff := m.backoff.initial
-	first := true
+	reported := false
+	defer func() {
+		if !reported {
+			ready <- errManagementClosed
+		}
+	}()
 
 	for {
 		conn, lines, err := m.open()
 		if err != nil {
-			if first {
-				ready <- err
-				first = false
-			} else {
-				log.Printf("openvpn[%s]: management interface not reachable, retrying in %s: %v", m.tag, backoff, err)
-			}
+			// A fresh process has no socket yet, and a dropped one is
+			// retried the same way: both are only logged.
+			log.Printf("openvpn[%s]: management interface not reachable, retrying in %s: %v", m.tag, backoff, err)
 			if !m.sleep(backoff) {
 				return
 			}
@@ -205,9 +210,9 @@ func (m *managementClient) run(ready chan<- error) {
 
 		backoff = m.backoff.initial
 		m.locked(func() { m.connected = true })
-		if first {
+		if !reported {
 			ready <- nil
-			first = false
+			reported = true
 		} else {
 			log.Printf("openvpn[%s]: management interface reconnected", m.tag)
 		}
