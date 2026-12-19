@@ -208,6 +208,21 @@ installer_release=$(sed -n 's/^VERSION="\${PG_NODE_VERSION:-\(.*\)}"$/\1/p' "$WO
 [ "$installer_release" = node-openvpn ] && ok "installer downloads from the node-openvpn release" || fail "installer release default is '$installer_release', expected node-openvpn"
 grep -q "/releases/download/node-openvpn/pasarguard-node-linux-" "$WORK/log" && ok "the download URL names the node-openvpn release" || fail "the download URL does not name the node-openvpn release"
 grep -q "/releases/download/node-dev/" "$WORK/log" && fail "the installer still downloads from node-dev" || ok "nothing was fetched from the node-dev release"
+
+# Re-running the installer on an existing node (after stopping the service) must keep the API key and certificate
+# while replacing the systemd unit, so a node installed by an earlier version upgrades cleanly.
+if [ "$RC" -eq 0 ]; then
+  old_key=$(sed -n 's/^API_KEY=//p' "$ENVF")
+  old_cert_sha=$(sha256sum "$CERT" | awk '{print $1}')
+  printf 'OLD UNIT WITHOUT CAPABILITIES\n' > "$UNIT"
+  rm -f "$WORK/service-up"
+  PATH="$BIN:$PATH" STUB_LOG="$WORK/log" bash "$WORK/installer.sh" >/dev/null 2>&1
+  rerun_rc=$?
+  [ "$rerun_rc" -eq 0 ] && ok "re-running the installer on an existing node succeeds" || fail "re-running the installer exited with $rerun_rc"
+  [ "$(sed -n 's/^API_KEY=//p' "$ENVF")" = "$old_key" ] && ok "re-run keeps the existing API key" || fail "re-run changed the API key"
+  [ "$(sha256sum "$CERT" | awk '{print $1}')" = "$old_cert_sha" ] && ok "re-run keeps the existing certificate" || fail "re-run replaced the certificate"
+  grep -q '^AmbientCapabilities=.*CAP_NET_ADMIN' "$UNIT" && ok "re-run replaces the old systemd unit with the new one" || fail "re-run did not upgrade the systemd unit"
+fi
 rm -rf "$WORK"
 echo
 if [ "$FAILED" -eq 0 ]; then echo "ALL ASSERTIONS PASSED"; else echo "$FAILED ASSERTION(S) FAILED"; fi
