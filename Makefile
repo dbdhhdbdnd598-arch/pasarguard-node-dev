@@ -81,7 +81,8 @@ ADDITION = GOMIPS=softfloat go build -o $(NAME)_softfloat -trimpath -ldflags "$(
 endif
 
 .PHONY: clean build test test-race-wireguard test-integration test-integration-full test-integration-wireguard \
-	install_geofiles check_geofiles update_geofiles_pin install_telemt
+	install_geofiles check_geofiles update_geofiles_pin install_telemt install_openvpn \
+	test-integration-openvpn
 
 build:
 	CGO_ENABLED=0 go build -o $(OUTPUT) $(PARAMS) $(MAIN)
@@ -293,6 +294,34 @@ else
 	@exit 1
 endif
 
+# OpenVPN backend: the distro's openvpn package. There is no upstream release
+# archive to pin; the package is what every distribution ships and what the
+# node image (Alpine) installs. Sets no version floor: the backend speaks the
+# management interface, stable since OpenVPN 2.1.
+install_openvpn: update_os
+ifeq ($(UNAME_S),Linux)
+	@echo "Installing OpenVPN for $(DISTRO)..."
+	if [ "$(DISTRO)" = "debian" ] || [ "$(DISTRO)" = "ubuntu" ]; then \
+		sudo apt-get update && sudo apt-get install -y openvpn; \
+	elif [ "$(DISTRO)" = "centos" ] || [ "$(DISTRO)" = "rhel" ]; then \
+		sudo yum install -y epel-release && sudo yum install -y openvpn; \
+	elif [ "$(DISTRO)" = "fedora" ]; then \
+		sudo dnf install -y openvpn; \
+	elif [ "$(DISTRO)" = "arch" ] || [ "$(DISTRO)" = "manjaro" ]; then \
+		sudo pacman -Sy --noconfirm openvpn; \
+	elif [ "$(DISTRO)" = "alpine" ]; then \
+		apk add --no-cache openvpn; \
+	else \
+		echo "Unsupported distribution: $(DISTRO)"; \
+		exit 1; \
+	fi
+	@echo "OpenVPN installed successfully"
+	@openvpn --version | head -1 || true
+else
+	@echo "Unsupported operating system: $(UNAME_S)"
+	@exit 1
+endif
+
 install_telemt: update_os
 ifeq ($(UNAME_S),Linux)
 	@if [ "$(TELEMT_OS_EFFECTIVE)" != "linux" ]; then \
@@ -368,6 +397,11 @@ test:
 
 test-race-wireguard:
 	GOTOOLCHAIN=auto CGO_ENABLED=1 go test -race -v -p 1 ./backend/wireguard
+
+# The live OpenVPN test: a real server and client, as root (tun device, nftables).
+# Skipped unless OPENVPN_BIN names the binary.
+test-integration-openvpn:
+	GOTOOLCHAIN=auto go test -v -p 1 -run '^TestLive' ./backend/openvpn
 
 serve:
 	go run ./cmd/node

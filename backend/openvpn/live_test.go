@@ -1,0 +1,276 @@
+//go:build linux
+
+package openvpn
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/pasarguard/node/common"
+	"github.com/pasarguard/node/config"
+)
+
+// The live test runs a real openvpn server through the backend and a real
+// openvpn client against it. It needs root (a tun device, nftables) and a
+// binary, so it runs only in CI, where OPENVPN_BIN is set.
+func requireLive(t *testing.T) string {
+	t.Helper()
+	bin := os.Getenv("OPENVPN_BIN")
+	if bin == "" {
+		t.Skip("set OPENVPN_BIN to run the live OpenVPN test")
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("the live OpenVPN test needs root (tun device, nftables)")
+	}
+	if _, err := os.Stat(bin); err != nil {
+		t.Skipf("OPENVPN_BIN %s is not an executable: %v", bin, err)
+	}
+	return bin
+}
+
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	c, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("find a free UDP port: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c.LocalAddr().(*net.UDPAddr).Port
+}
+
+// livePKI builds a throwaway CA, server certificate and tls-crypt key. The
+// tls-crypt key comes from openvpn's own --genkey, so it is exactly the
+// format a real one has.
+func livePKI(t *testing.T, bin string) PKI {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "pg-live-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "pg-live-test-server"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"pg-live-test-server"},
+	}
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverKeyDER, err := x509.MarshalECPrivateKey(serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyPath := filepath.Join(t.TempDir(), "tls-crypt.key")
+	if out, err := exec.Command(bin, "--genkey", "secret", keyPath).CombinedOutput(); err != nil {
+		t.Fatalf("openvpn --genkey: %v: %s", err, out)
+	}
+	tlsCrypt, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pemBlock := func(typ string, der []byte) string {
+		return string(pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der}))
+	}
+	return PKI{
+		CACert:      pemBlock("CERTIFICATE", caDER),
+		ServerCert:  pemBlock("CERTIFICATE", serverDER),
+		ServerKey:   pemBlock("EC PRIVATE KEY", serverKeyDER),
+		TLSCryptKey: string(tlsCrypt),
+	}
+}
+
+func liveConfigJSON(t *testing.T, port int, network string, pki PKI) string {
+	t.Helper()
+	q := func(s string) string { return fmt.Sprintf("%q", s) }
+	return `{"instances":[{"tag":"live","protocol":"udp","port":` + fmt.Sprint(port) + `,"network":` + q(network) + `}],` +
+		`"pki":{"ca_cert":` + q(pki.CACert) + `,"server_cert":` + q(pki.ServerCert) + `,"server_key":` + q(pki.ServerKey) + `,"tls_crypt_key":` + q(pki.TLSCryptKey) + `}}`
+}
+
+// TestLiveServerAcceptsAClientAndCutsARemovedUser is the end-to-end proof:
+// the backend starts a real openvpn server, a real client authenticates
+// through the management interface with panel credentials, traffic is
+// counted, and removing the user ends the session.
+func TestLiveServerAcceptsAClientAndCutsARemovedUser(t *testing.T) {
+	bin := requireLive(t)
+	port := freeUDPPort(t)
+	const network = "10.254.254.0/24"
+	pki := livePKI(t, bin)
+
+	ovConfig, err := NewConfig(liveConfigJSON(t, port, network, pki))
+	if err != nil {
+		t.Fatalf("NewConfig: %v", err)
+	}
+	cfg := config.NewTestConfig(t.TempDir(), uuid.New())
+	cfg.OpenVPNExecutablePath = bin
+
+	user := &common.User{
+		Email:    "live@example.com",
+		Inbounds: []string{"live"},
+		Proxies:  &common.Proxy{OpenVpn: &common.OpenVpnUser{Username: "live", Password: "live-pass"}},
+	}
+	b, err := New(context.Background(), cfg, ovConfig, []*common.User{user})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer b.Shutdown()
+	if !b.Started() {
+		t.Fatal("backend did not start")
+	}
+	t.Logf("openvpn %s started on udp/%d", b.Version(), port)
+
+	// A real client, configured the way the panel's .ovpn will be.
+	dir := t.TempDir()
+	userpass := filepath.Join(dir, "userpass.txt")
+	if err := os.WriteFile(userpass, []byte("live\nlive-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clientConf := filepath.Join(dir, "client.ovpn")
+	client := fmt.Sprintf(`client
+dev tun
+proto udp
+remote 127.0.0.1 %d
+resolv-retry infinite
+nobind
+explicit-exit-notify 1
+auth-user-pass %s
+remote-cert-tls server
+verb 3
+<ca>
+%s
+</ca>
+<tls-crypt>
+%s
+</tls-crypt>
+`, port, userpass, strings.TrimSpace(pki.CACert), strings.TrimSpace(pki.TLSCryptKey))
+	if err := os.WriteFile(clientConf, []byte(client), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "--config", clientConf)
+	out := &strings.Builder{}
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	clientDone := make(chan error, 1)
+	go func() { clientDone <- cmd.Wait() }()
+	defer func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		select {
+		case <-clientDone:
+		case <-time.After(5 * time.Second):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+	}()
+
+	// The client authenticates through the management interface.
+	deadline := time.Now().Add(30 * time.Second)
+	for b.sessionsOf("live@example.com") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the client did not connect; client output:\n%s", out.String())
+		}
+		select {
+		case err := <-clientDone:
+			t.Fatalf("the client exited early: %v\n%s", err, out.String())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	t.Log("a real client authenticated through the management interface")
+
+	// Traffic through the tunnel is counted: the client's keepalive alone
+	// moves bytes on the data channel, so a non-zero counter proves the
+	// bytecount path end to end.
+	sample := func() int64 {
+		stats, err := b.GetStats(context.Background(), &common.StatRequest{Type: common.StatType_UserStat, Name: "live@example.com"})
+		if err != nil {
+			t.Fatalf("GetStats: %v", err)
+		}
+		var total int64
+		for _, s := range stats.GetStats() {
+			total += s.GetValue()
+		}
+		return total
+	}
+	deadline = time.Now().Add(30 * time.Second)
+	for sample() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no traffic was counted for the connected client; client output:\n%s", out.String())
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Logf("traffic counted: %d bytes", sample())
+
+	// Removing the user ends its session, in the same call.
+	if err := b.UpdateUsers(context.Background(), []*common.User{{Email: "live@example.com"}}); err != nil {
+		t.Fatalf("UpdateUsers: %v", err)
+	}
+	deadline = time.Now().Add(30 * time.Second)
+	for b.sessionsOf("live@example.com") != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the removed user's session is still up")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Log("the removed user's session was cut")
+
+	// NAT was installed for the instance's network and is gone after Shutdown.
+	if !nftHasRule(network) {
+		t.Fatalf("no masquerade rule for %s while the backend runs", network)
+	}
+	b.Shutdown()
+	if nftHasRule(network) {
+		t.Fatalf("the masquerade rule for %s survived Shutdown", network)
+	}
+}
+
+// nftHasRule reports whether a masquerade rule for the network exists. A
+// listing failure reads as absent, which only weakens this check.
+func nftHasRule(network string) bool {
+	out, err := exec.Command("nft", "list", "table", nftTableFamily, nftTableName).CombinedOutput()
+	return err == nil && strings.Contains(string(out), network) && strings.Contains(string(out), "masquerade")
+}

@@ -35,6 +35,10 @@ jobs:
       - name: Install telemt
         run: make install_telemt
 
+      # OpenVPN backend: the live integration test (backend/openvpn) runs the real server and client as root
+      - name: Install openvpn
+        run: make install_openvpn
+
       - name: install wg
         run: make install_wg
 
@@ -50,6 +54,7 @@ jobs:
       - name: Run regular test suite
         env:
           MTPROTO_TELEMT_BIN: /usr/local/bin/telemt
+          OPENVPN_BIN: /usr/sbin/openvpn
           NODE_TEST_NGINX: /usr/sbin/nginx
         run: TEST_INTEGRATION=true go test ./... -v -p 1
 
@@ -58,3 +63,6 @@ jobs:
 
       - name: Run wireguard integration tests
         run: sudo -E make test-integration-wireguard
+
+      - name: Run OpenVPN integration tests
+        run: sudo -E OPENVPN_BIN=/usr/sbin/openvpn make test-integration-openvpn
