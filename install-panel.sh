@@ -12,8 +12,8 @@
 #
 #   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-panel.sh)"
 #
-# The panel image comes from this repository's public release (node-dev), so no sign-in is needed. A newer
-# panel build is published there by the panel repository's CI; re-running this script picks it up.
+# The panel image is public on GHCR and rebuilt on every push to the panel repository, so this installer always
+# gets the newest build and needs no sign-in.
 #
 # Environment variables:
 #   PANEL_IMAGE        panel image (default: ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev)
@@ -23,7 +23,6 @@
 set -euo pipefail
 
 PANEL_IMAGE="${PANEL_IMAGE:-ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev}"
-PANEL_IMAGE_URL="${PANEL_IMAGE_URL:-https://github.com/dbdhhdbdnd598-arch/pasarguard-node-dev/releases/download/node-dev/pasarguard-panel-linux-amd64.tar.gz}"
 APP_DIR_DEFAULT="${APP_DIR_DEFAULT:-/opt/pasarguard}"
 PG_SCRIPT_COMMIT="${PG_SCRIPT_COMMIT:-95845c7638dd02f59cbc88443424cf56f428c071}"
 PG_SCRIPT_SHA256="${PG_SCRIPT_SHA256:-8125699258ba272b1fce5915c0f18f593fe1734a9961f2fad3579af3a8969743}"
@@ -60,29 +59,12 @@ install_command() {
   install -m 755 "$WRAPPER_DEST" "$COMMAND_PATH"
 }
 
-# Load the panel image from the public release into Docker and tag it under the name the compose file uses.
-# The compose file then references an image that is already present, so nothing is pulled from a registry.
-load_panel_image() {
+# Pull the panel image before the installer needs it: the official installer only pulls what its compose file
+# names, and the compose file is switched to ours afterwards.
+pull_panel_image() {
   command -v docker >/dev/null 2>&1 || die "docker is not installed; the official installer installs it, so run: $0 install"
-  local have
-  have=$(docker image inspect --format '{{.Id}}' "$PANEL_IMAGE" 2>/dev/null || true)
-  if [ -n "$have" ]; then
-    log "panel image is already loaded"
-    return 0
-  fi
-  log "downloading the panel image"
-  local name; name=$(basename "$PANEL_IMAGE_URL")
-  fetch "$PANEL_IMAGE_URL" "$TMP_DIR/$name"
-  fetch "$PANEL_IMAGE_URL.sha256" "$TMP_DIR/$name.sha256"
-  # Accept a checksum file with or without the file name in it.
-  local expected; expected=$(awk '{print $1}' "$TMP_DIR/$name.sha256")
-  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "the checksum file for the panel image is malformed"
-  printf '%s  %s\n' "$expected" "$name" > "$TMP_DIR/check.sha256"
-  (cd "$TMP_DIR" && sha256sum -c check.sha256 >/dev/null) || die "the panel image does not match its checksum"
-  docker load -i "$TMP_DIR/$name" >/dev/null || die "could not load the panel image into Docker"
-  [ "$PANEL_IMAGE" = "ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev" ] \
-    || docker tag ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev "$PANEL_IMAGE"
-  docker image inspect --format '{{.Id}}' "$PANEL_IMAGE" >/dev/null 2>&1 || die "the panel image is not in Docker after loading it"
+  log "pulling the panel image"
+  docker pull -q "$PANEL_IMAGE" >/dev/null || die "could not pull $PANEL_IMAGE"
 }
 
 main() {
@@ -102,7 +84,7 @@ main() {
   fi
   install -d -m 755 "$LIB_DIR"
   install -m 755 "$TMP_DIR/pasarguard.sh" "$OFFICIAL_DEST"
-  load_panel_image
+  pull_panel_image
   install_command
   # This script only installs. A leading "install" from the caller is dropped so it is not passed twice;
   # everything else (for example --no-ssl or --database mysql) goes to the official installer.

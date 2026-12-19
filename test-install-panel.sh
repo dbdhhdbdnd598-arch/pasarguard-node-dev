@@ -47,10 +47,6 @@ exit 0
 EOF
 chmod 755 "$ROOT/work/fake-official.sh"
 
-# ---- a stand-in for the panel image archive: any file with a matching checksum file ----
-echo "not a real image, just bytes for the checksum" > "$ROOT/work/fake-image.tar.gz"
-(cd "$ROOT/work" && sha256sum fake-image.tar.gz > fake-image.tar.gz.sha256 && mv fake-image.tar.gz.sha256 tmp && sed 's#  fake-image#  pasarguard-panel-linux-amd64.tar.gz#' tmp > fake-image.tar.gz.sha256 && rm tmp)
-
 # ---- stubs ----
 cat > "$WORK/bin/curl" <<EOF
 #!/usr/bin/env bash
@@ -59,8 +55,6 @@ for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
 case "\$*" in
   */pasarguard.sh) cp "$ROOT/work/fake-official.sh" "\$out" ;;
   */pasarguard-command.sh) cp "$WRAPPER" "\$out" ;;
-  */pasarguard-panel-linux-amd64.tar.gz) cp "$ROOT/work/fake-image.tar.gz" "\$out" ;;
-  */pasarguard-panel-linux-amd64.tar.gz.sha256) cp "$ROOT/work/fake-image.tar.gz.sha256" "\$out" ;;
   *) exit 22 ;;
 esac
 EOF
@@ -68,8 +62,7 @@ cat > "$WORK/bin/docker" <<EOF
 #!/usr/bin/env bash
 echo "docker \$*" >> "$WORK/docker.log"
 case "\$1 \$2" in
-  "image inspect") [ -f "$WORK/image-loaded" ] || exit 1 ;;   # unknown until it has been loaded
-  "load -i") cat >/dev/null; touch "$WORK/image-loaded" ;;
+  "pull -q") touch "$WORK/image-pulled" ;;
 esac
 exit 0
 EOF
@@ -148,8 +141,8 @@ run "$WORK/installer.sh" install 2>&1 | sed 's/^/  | /'
 grep -q "image: mysql:lts" <(compose) && grep -q "image: phpmyadmin:latest" <(compose) && ok "compose: other services untouched" || fail "compose: a non-panel service was modified"
 grep -q "depends_on: \[mysql\]" <(compose) && ok "compose: the rest of the panel service definition is intact" || fail "compose: the service definition was damaged"
 grep -q -- "-p pasarguard up -d --remove-orphans" "$WORK/docker.log" && ok "panel started on our image (compose up -d)" || fail "docker compose up was not called"
-grep -q "load -i" "$WORK/docker.log" && ok "panel image loaded from the public release" || fail "panel image was not loaded"
-grep -q "login" "$WORK/docker.log" && fail "a registry login happened (it must not be needed)" || ok "no registry sign-in anywhere"
+grep -q "pull -q ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev" "$WORK/docker.log" && ok "panel image pulled from the public GHCR package" || fail "panel image was not pulled"
+grep -q "login" "$WORK/docker.log" && fail "a registry sign-in happened (it must not be needed)" || ok "no registry sign-in anywhere"
 grep -q "keep_our_image" "$ROOT/usr/local/bin/pasarguard" && ok "the command at /usr/local/bin/pasarguard is ours, not the stock one" || fail "the stock command overwrote ours"
 [ ! -s "$WORK/stock.log" ] && ok "the stock command never ran" || fail "stock command ran: $(cat "$WORK/stock.log")"
 bash -n "$ROOT/usr/local/bin/pasarguard" 2>/dev/null && ok "installed command parses" || fail "installed command does not parse"
