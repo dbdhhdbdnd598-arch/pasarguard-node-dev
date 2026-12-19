@@ -1,0 +1,38 @@
+name: Test Installers
+
+on:
+  push:
+    branches: ['dev', 'main']
+    paths: ['install-node.sh', 'install-panel.sh', 'pasarguard-command.sh', 'test-installer.sh', 'test-install-panel.sh', '.github/workflows/test-installers.yml']
+  pull_request:
+    paths: ['install-node.sh', 'install-panel.sh', 'pasarguard-command.sh', 'test-install-panel.sh', 'pasarguard-command.sh', 'test-installer.sh', '.github/workflows/test-installers.yml']
+  workflow_dispatch:
+
+jobs:
+  installer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: shellcheck
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq --no-install-recommends shellcheck >/dev/null
+          shellcheck -S warning install-node.sh test-installer.sh install-panel.sh pasarguard-command.sh test-install-panel.sh
+
+      - name: Run the node installer in its sandbox
+        # The harness redirects every path, stubs apt-get/systemctl/curl and uses inert binaries:
+        # nothing is installed and no node runs here.
+        run: ./test-installer.sh
+
+      - name: Run the panel installer and its command in their sandbox
+        # The harness stubs curl/docker/yq and the official script: no container is started here.
+        run: ./test-install-panel.sh
+
+      - name: The command wrapper pinned in the installer is the committed one
+        run: |
+          set -euo pipefail
+          pinned=$(grep -oE '^WRAPPER_SHA256="\$\{WRAPPER_SHA256:-[a-f0-9]{64}\}"' install-panel.sh | grep -oE '[a-f0-9]{64}')
+          echo "$pinned  pasarguard-command.sh" | sha256sum -c -
