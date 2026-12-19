@@ -131,12 +131,11 @@ type managementClient struct {
 	// together while one is up. run serves commands; gone is closed when
 	// run stops serving it, so a request waiting to hand over a command
 	// gives up at once rather than waiting for a goroutine that has moved on.
-	conn        net.Conn
-	commands    chan *command
-	gone        chan struct{}
-	connected   bool
-	connectedAt time.Time
-	totals      map[string]traffic // traffic of finished sessions, per email
+	conn      net.Conn
+	commands  chan *command
+	gone      chan struct{}
+	connected bool
+	totals    map[string]traffic // traffic of finished sessions, per email
 	// lastSeenIPs is when a real address was last seen, per email.
 	lastSeenIPs map[string]map[string]int64
 	dials       int
@@ -205,10 +204,7 @@ func (m *managementClient) run(ready chan<- error) {
 		}
 
 		backoff = m.backoff.initial
-		m.locked(func() {
-			m.connected = true
-			m.connectedAt = time.Now()
-		})
+		m.locked(func() { m.connected = true })
 		if first {
 			ready <- nil
 			first = false

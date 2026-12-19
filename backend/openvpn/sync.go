@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"time"
 
 	"github.com/pasarguard/node/backend"
@@ -42,23 +43,26 @@ func (b *OpenVPN) UpdateUsers(ctx context.Context, users []*common.User) error {
 	if err := b.lock(ctx); err != nil {
 		return backend.RetryLater(err)
 	}
-	next := b.currentCredentials()
+	next := b.auth.snapshot()
+	onInstance := b.tagSet()
 	for _, user := range users {
 		if user == nil {
 			continue
 		}
-		// A user the panel removed arrives with no inbounds at all; one
-		// moved off every OpenVPN instance arrives without one of ours.
-		if !slicesContainsAny(user.GetInbounds(), b.instanceTags()) {
-			delete(next, b.usernameByEmail(user.GetEmail()))
+		// A user the panel removed arrives with no inbounds at all; one moved
+		// off every OpenVPN instance arrives without one of ours. Either way
+		// its current credentials go, so a renamed username leaves no orphan.
+		email := user.GetEmail()
+		if !overlaps(user.GetInbounds(), onInstance) {
+			delete(next, b.auth.usernameOf(email))
 			continue
 		}
 		cred, username, err := credentialFromUser(user)
 		if err != nil {
-			logSkippedUser(user.GetEmail(), err)
+			logSkippedUser(email, err)
 			continue
 		}
-		delete(next, b.usernameByEmail(user.GetEmail()))
+		delete(next, b.auth.usernameOf(email))
 		next[username] = cred
 	}
 	b.applyCredentials(next)
@@ -105,33 +109,22 @@ func (b *OpenVPN) lock(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (b *OpenVPN) currentCredentials() map[string]credential {
-	return b.auth.snapshot()
-}
-
-func (b *OpenVPN) instanceTags() []string {
-	tags := make([]string, 0, len(b.instances))
+// tagSet is the configured instance tags, for testing whether a user's
+// inbounds name one of them.
+func (b *OpenVPN) tagSet() map[string]struct{} {
+	tags := make(map[string]struct{}, len(b.instances))
 	for _, inst := range b.instances {
-		tags = append(tags, inst.cfg.Tag)
+		tags[inst.cfg.Tag] = struct{}{}
 	}
 	return tags
 }
 
-// usernameByEmail is the OpenVPN username a panel user currently holds, or
-// "" when none: a user whose username changed must lose the old entry.
-func (b *OpenVPN) usernameByEmail(email string) string {
-	return b.auth.usernameOf(email)
-}
-
-func slicesContainsAny(values, anyOf []string) bool {
-	for _, v := range values {
-		for _, a := range anyOf {
-			if v == a {
-				return true
-			}
-		}
-	}
-	return false
+// overlaps reports whether any of values is a key of set.
+func overlaps(values []string, set map[string]struct{}) bool {
+	return slices.ContainsFunc(values, func(v string) bool {
+		_, ok := set[v]
+		return ok
+	})
 }
 
 // --- stats ---

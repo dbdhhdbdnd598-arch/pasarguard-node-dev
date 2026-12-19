@@ -266,7 +266,12 @@ func (b *OpenVPN) startInstance(ctx context.Context, inst *instance) error {
 
 	management := newManagementClient(inst.cfg.Tag, inst.socketPath, inst.password, b.auth.authenticate, managementBackoff{})
 	management.SetSessionCounter(b.sessionsOf)
-	if err := management.Connect(ctx); err != nil {
+	// Bound the wait even for a caller with no deadline (the supervisor's
+	// lifetime context), so an instance whose interface never comes up
+	// cannot hold the sync lock forever.
+	connectCtx, cancel := context.WithTimeout(ctx, managementStartupTimeout)
+	defer cancel()
+	if err := management.Connect(connectCtx); err != nil {
 		proc.stop()
 		return fmt.Errorf("instance %q: management interface: %w; recent output:\n%s",
 			inst.cfg.Tag, err, strings.Join(proc.tail(10), "\n"))

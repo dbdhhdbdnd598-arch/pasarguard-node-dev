@@ -34,8 +34,6 @@ const (
 	nftManglePriority   = -150
 )
 
-var errNoForwardChain = errors.New("openvpn: no usable nftables forward chain found")
-
 // hostRoutingPlan is every nft command a start issues, as text. Building it
 // is pure, so the rule set is tested without touching nftables.
 type hostRoutingPlan struct {
@@ -118,10 +116,13 @@ func applyHostRouting(plan *hostRoutingPlan) func() {
 		log.Printf("openvpn host routing: enabling IPv4 forwarding failed: %v", err)
 	}
 
+	// The table and chain are created once and survive restarts, since
+	// other instances may still use them; nft reports existing ones as "File
+	// exists". Only a failure to create them stops the NAT rules.
 	if err := runNFT(plan.createTable); err != nil && !nftAlreadyExists(err) {
-		log.Printf("openvpn host routing: nftables table failed: %v", err)
+		log.Printf("openvpn host routing: nftables table failed, clients will not reach the host network: %v", err)
 	} else if err := runNFT(plan.createChain); err != nil && !nftAlreadyExists(err) {
-		log.Printf("openvpn host routing: nftables nat chain failed: %v", err)
+		log.Printf("openvpn host routing: nftables nat chain failed, clients will not reach the host network: %v", err)
 	} else {
 		for _, rule := range plan.masquerade {
 			if err := runNFT("add", "rule", nftTableFamily, nftTableName, nftPostroutingChain, rule); err != nil {
