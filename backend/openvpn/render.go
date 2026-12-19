@@ -1,0 +1,93 @@
+package openvpn
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+)
+
+// prefixNetmask is the dotted netmask of a validated IPv4 prefix, the form
+// OpenVPN's server directive takes (10.8.0.0 255.255.255.0).
+func prefixNetmask(prefix netip.Prefix) string {
+	bits := prefix.Bits()
+	var mask [4]byte
+	for i := range mask {
+		n := min(max(bits-8*i, 0), 8)
+		mask[i] = byte(0xFF << (8 - n))
+	}
+	return netip.AddrFrom4(mask).String()
+}
+
+// serverConfigVersion is the verbosity OpenVPN logs at. 3 shows connection
+// outcomes without per-packet noise.
+const serverConfigVersion = 3
+
+var errUnvalidatedInstance = errors.New("openvpn: instance was not produced by NewConfig")
+
+// RenderInstance writes the complete OpenVPN server config for one instance.
+// Everything the process needs is in this one file: the four PKI blocks are
+// inline, the management interface is a unix socket protected by a password
+// file. The password itself is never in this text.
+//
+// No compression directive is ever written (VORACLE), nor script-security or
+// client-config-dir: clients are authenticated and configured only through
+// the management interface.
+func RenderInstance(inst *InstanceConfig, pki PKI, managementSocket, managementPasswordFile string) (string, error) {
+	if inst == nil || !inst.Prefix.IsValid() || inst.Dev == "" {
+		return "", errUnvalidatedInstance
+	}
+	if err := validatePKI(pki); err != nil {
+		return "", err
+	}
+
+	var b strings.Builder
+	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
+
+	line("proto %s", inst.Protocol)
+	line("port %d", inst.Port)
+	line("dev %s", inst.Dev)
+	line("topology subnet")
+	line("server %s %s", inst.Prefix.Addr(), prefixNetmask(inst.Prefix))
+	line("keepalive %d %d", inst.KeepaliveInterval, inst.KeepaliveTimeout)
+	line("cipher %s", inst.Cipher)
+	line("auth %s", inst.Auth)
+	// Server mode asks for Diffie-Hellman parameters unless told otherwise.
+	// The PKI carries none, and TLS negotiates an ephemeral key exchange on
+	// its own, so classic DH is not used.
+	line("dh none")
+
+	if inst.MaxClients > 0 {
+		line("max-clients %d", inst.MaxClients)
+	}
+	if inst.TunMTU > 0 {
+		line("tun-mtu %d", inst.TunMTU)
+	}
+	if inst.RedirectGateway {
+		line(`push "redirect-gateway def1 bypass-dhcp"`)
+	}
+	for _, dns := range inst.DNSServers {
+		line(`push "dhcp-option DNS %s"`, strings.TrimSpace(dns))
+	}
+
+	line("management %s unix %s", managementSocket, managementPasswordFile)
+	line("management-client-auth")
+	line("verify-client-cert none")
+	line("username-as-common-name")
+
+	line("<ca>")
+	b.WriteString(pki.CACert)
+	line("</ca>")
+	line("<cert>")
+	b.WriteString(pki.ServerCert)
+	line("</cert>")
+	line("<key>")
+	b.WriteString(pki.ServerKey)
+	line("</key>")
+	line("<tls-crypt>")
+	b.WriteString(pki.TLSCryptKey)
+	line("</tls-crypt>")
+
+	line("verb %d", serverConfigVersion)
+	return b.String(), nil
+}
