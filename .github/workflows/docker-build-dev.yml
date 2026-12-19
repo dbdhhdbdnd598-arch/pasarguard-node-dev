@@ -127,12 +127,20 @@ jobs:
           archives: pasarguard-node-linux-amd64.tar.gz, pasarguard-node-linux-arm64.tar.gz
           each <archive>.sha256 holds the checksum of the archive next to it
           EOF
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          # Keep the release and replace only this workflow's own files: the panel image is published to the
+          # same release by hand and must survive a node build.
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "PasarGuard node ($RELEASE_TAG, rolling)" \
+              --notes-file dist/BUILD_INFO.txt \
+              --prerelease --latest=false
           fi
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --title "PasarGuard node ($RELEASE_TAG, rolling)" \
-            --notes-file dist/BUILD_INFO.txt \
-            --prerelease --latest=false \
+          for asset in pasarguard-node-linux-amd64.tar.gz pasarguard-node-linux-amd64.tar.gz.sha256 \
+                       pasarguard-node-linux-arm64.tar.gz pasarguard-node-linux-arm64.tar.gz.sha256; do
+            gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true
+          done
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             dist/pasarguard-node-linux-amd64.tar.gz dist/pasarguard-node-linux-amd64.tar.gz.sha256 \
-            dist/pasarguard-node-linux-arm64.tar.gz dist/pasarguard-node-linux-arm64.tar.gz.sha256
+            dist/pasarguard-node-linux-arm64.tar.gz dist/pasarguard-node-linux-arm64.tar.gz.sha256 \
+            --clobber
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file dist/BUILD_INFO.txt
