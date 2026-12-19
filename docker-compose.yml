@@ -9,6 +9,9 @@ services:
       - NET_ADMIN
     # WireGuard in this image uses the Linux kernel interface.
     # The host must have WireGuard kernel support available (for example: modprobe wireguard).
+    # OpenVPN creates its tun interfaces through the host's tun device, which the container must be given.
+    devices:
+      - /dev/net/tun:/dev/net/tun
 
     environment:
       SERVICE_PORT: 62050
