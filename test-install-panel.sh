@@ -150,7 +150,6 @@ grep -q "depends_on: \[mysql\]" <(compose) && ok "compose: the rest of the panel
 grep -q -- "-p pasarguard up -d --remove-orphans" "$WORK/docker.log" && ok "panel started on our image (compose up -d)" || fail "docker compose up was not called"
 grep -q "load -i" "$WORK/docker.log" && ok "panel image loaded from the public release" || fail "panel image was not loaded"
 grep -q "login" "$WORK/docker.log" && fail "a registry login happened (it must not be needed)" || ok "no registry sign-in anywhere"
-grep -q "pasarguard-panel-linux-amd64.tar.gz" "$WORK/official.log" 2>/dev/null; curl_saw=$(grep -c "pasarguard-panel-linux-amd64.tar.gz" "$WORK/curl.log" 2>/dev/null || echo 0)
 grep -q "keep_our_image" "$ROOT/usr/local/bin/pasarguard" && ok "the command at /usr/local/bin/pasarguard is ours, not the stock one" || fail "the stock command overwrote ours"
 [ ! -s "$WORK/stock.log" ] && ok "the stock command never ran" || fail "stock command ran: $(cat "$WORK/stock.log")"
 bash -n "$ROOT/usr/local/bin/pasarguard" 2>/dev/null && ok "installed command parses" || fail "installed command does not parse"
