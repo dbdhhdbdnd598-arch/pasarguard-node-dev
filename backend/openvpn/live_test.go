@@ -45,14 +45,17 @@ func requireLive(t *testing.T) string {
 	return bin
 }
 
+// freeUDPPort finds a UDP port nothing is bound to, and releases it so the
+// server can bind it.
 func freeUDPPort(t *testing.T) int {
 	t.Helper()
 	c, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("find a free UDP port: %v", err)
 	}
-	t.Cleanup(func() { c.Close() })
-	return c.LocalAddr().(*net.UDPAddr).Port
+	port := c.LocalAddr().(*net.UDPAddr).Port
+	c.Close()
+	return port
 }
 
 // livePKI builds a throwaway CA, server certificate and tls-crypt key. The
