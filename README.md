@@ -35,21 +35,17 @@ docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-node-dev:dev
 sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-panel.sh)"
 ```
 
-This runs the official PasarGuard panel installer unchanged (same questions, SSL and database setup) and then starts
-the panel on `ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev`, which is the `dev` branch with per-admin
-**My Hosts**, **Subscription pages** and the Telegram proxy. The official script is pinned to one commit and
-checked by its SHA-256.
+This runs the official PasarGuard panel installer unchanged (same questions, SSL and database setup) and starts the
+panel on `ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev`: the `dev` branch with per-admin **My Hosts**,
+**Subscription pages** and the Telegram proxy. No sign-in and no token: the panel image comes from this
+repository's public release and is loaded into Docker directly.
 
-That image is in a **private** package, so it cannot be pulled anonymously. Sign in once on the server first; the
-token stays out of the one-liner and out of the shell history:
+The panel switches to this image by itself about a minute after it comes up, while the installer is still showing
+the logs. Press Ctrl-C when you are done reading them. `pasarguard` stays usable as before (`status`, `logs`,
+`backup`, `update`, …) and keeps the panel on this image.
 
-```
-read -rs PANEL_GHCR_TOKEN; export PANEL_GHCR_TOKEN      # paste the token, press Enter
-echo "$PANEL_GHCR_TOKEN" | sudo -E docker login ghcr.io -u <github user> --password-stdin
-```
-
-`pasarguard` stays usable as before (`status`, `logs`, `backup`, `update`, …). It now keeps the panel on this image:
-`pasarguard update` and `pasarguard install` would otherwise write the stock image back.
+To publish a newer panel image: `docker save <image> | gzip > pasarguard-panel-linux-amd64.tar.gz`, add its
+`.sha256` (`sha256sum <file> > <file>.sha256`), and upload both to the `node-dev` release.
 
 ## Files
 
