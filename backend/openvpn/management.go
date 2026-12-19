@@ -2,6 +2,7 @@ package openvpn
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -250,8 +251,8 @@ func (m *managementClient) open() (net.Conn, <-chan string, error) {
 	}
 	reader := bufio.NewReaderSize(conn, maxManagementLine)
 
-	if !m.awaitPasswordPrompt(reader) {
-		return fail("management interface did not ask for a password")
+	if err := m.awaitPasswordPrompt(reader); err != nil {
+		return fail("%w", err)
 	}
 	// OpenVPN greets a connecting client with ENTER PASSWORD: and takes the
 	// password as the next line. Three wrong passwords close the connection.
@@ -300,25 +301,34 @@ func (m *managementClient) open() (net.Conn, <-chan string, error) {
 	return conn, lines, nil
 }
 
-// awaitPasswordPrompt reads up to the ENTER PASSWORD: greeting, skipping the
-// welcome banner and other real-time lines that may precede it.
-func (m *managementClient) awaitPasswordPrompt(reader *bufio.Reader) bool {
-	for range 16 {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			return false
+// awaitPasswordPrompt reads until OpenVPN's ENTER PASSWORD: greeting. The
+// greeting carries no line break (OpenVPN writes it without one), so it is
+// recognised by its prefix rather than read as a line. Real-time lines such
+// as the welcome banner, which do end in a newline, may come first.
+func (m *managementClient) awaitPasswordPrompt(reader *bufio.Reader) error {
+	var got []byte
+	prompt := []byte("ENTER PASSWORD:")
+	buf := make([]byte, 256)
+	for len(got) < maxManagementLine {
+		n, err := reader.Read(buf)
+		got = append(got, buf[:n]...)
+		if bytes.HasPrefix(got, prompt) {
+			return nil
 		}
-		switch strings.TrimRight(line, "\r\n") {
-		case "ENTER PASSWORD:":
-			return true
-		case "":
-		default:
-			if !strings.HasPrefix(line, ">") {
-				return false
+		// Anything else is a whole line, such as the welcome banner or the
+		// reply to an earlier command: consume it and keep waiting.
+		if idx := bytes.IndexByte(got, '\n'); idx >= 0 {
+			line := strings.TrimSpace(string(got[:idx]))
+			if !strings.HasPrefix(line, ">") && line != "" {
+				return fmt.Errorf("management interface did not ask for a password: %s", line)
 			}
+			got = got[idx+1:]
+		}
+		if err != nil {
+			return fmt.Errorf("waiting for the password prompt: %w", err)
 		}
 	}
-	return false
+	return errors.New("management interface sent no password prompt")
 }
 
 // awaitAcknowledgement reads lines until a SUCCESS or ERROR reply to the

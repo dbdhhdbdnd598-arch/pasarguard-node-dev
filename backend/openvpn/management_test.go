@@ -88,7 +88,9 @@ func (f *fakeManagement) handle(conn net.Conn) {
 	password := f.password
 	f.mu.Unlock()
 
-	if _, err := fmt.Fprintln(conn, "ENTER PASSWORD:"); err != nil {
+	// OpenVPN writes the prompt without a line break (manage.c
+	// man_prompt), unlike every other line it sends.
+	if _, err := fmt.Fprint(conn, "ENTER PASSWORD:"); err != nil {
 		return
 	}
 	reader := bufio.NewReader(conn)
