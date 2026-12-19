@@ -145,7 +145,6 @@ esac
 # service whose ReadWritePaths entry is missing, and the sandbox copy must leave nothing behind elsewhere.
 rwpaths=$(sed -n 's/^ReadWritePaths=//p' "$UNIT" 2>/dev/null)
 [ -n "$rwpaths" ] || fail "unit has no ReadWritePaths"
-missing=0
 for p in $rwpaths; do
   if [ -d "$p" ]; then ok "ReadWritePaths entry exists: $p"; else fail "ReadWritePaths entry is not a directory after the install: $p"; fi
 done
