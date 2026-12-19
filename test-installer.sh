@@ -194,6 +194,13 @@ PY
 fi
 
 grep -q "A NODE BINARY WAS EXECUTED" "$WORK/log" && fail "a node binary was executed" || ok "no node binary was executed"
+
+# OpenVPN is a system package next to the node, as its backend drives the openvpn binary directly.
+apt_line=$(grep -E '^apt-get install' "$WORK/log" | tail -1)
+case " $apt_line " in
+  *" openvpn "*) ok "apt install line includes openvpn" ;;
+  *) fail "apt install line does not include openvpn: $apt_line" ;;
+esac
 rm -rf "$WORK"
 echo
 if [ "$FAILED" -eq 0 ]; then echo "ALL ASSERTIONS PASSED"; else echo "$FAILED ASSERTION(S) FAILED"; fi

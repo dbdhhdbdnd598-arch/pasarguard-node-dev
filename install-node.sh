@@ -45,7 +45,7 @@ node_setting() {
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq >/dev/null 2>&1 || true
-  apt-get install -y -qq --no-install-recommends ca-certificates curl openssl python3 >/dev/null
+  apt-get install -y -qq --no-install-recommends ca-certificates curl openssl python3 openvpn >/dev/null
 }
 
 download_binaries() {
