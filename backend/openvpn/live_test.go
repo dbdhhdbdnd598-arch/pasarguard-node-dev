@@ -286,8 +286,9 @@ func nftHasRule(network string) bool {
 // to cause by leaving tmp-dir to OpenVPN's default.
 //
 // The read-only /tmp is made with a private mount namespace, so the runner's
-// own /tmp is untouched; inside it the backend itself still has to write its
-// config, which lives under the test's own directory, not /tmp.
+// own /tmp is untouched. Inside it the test's own files go under /var/tmp,
+// which stays writable: only OpenVPN's default is taken away, and the test
+// checks that it really was.
 func TestLiveServerStartsWithReadOnlyTmp(t *testing.T) {
 	bin := requireLive(t)
 	if _, err := exec.LookPath("unshare"); err != nil {
@@ -306,19 +307,41 @@ func TestLiveServerStartsWithReadOnlyTmp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewConfig: %v", err)
 	}
-	cfg := config.NewTestConfig(t.TempDir(), uuid.New())
+	// Inside the namespace the base path is a short subdirectory of the work
+	// directory, not t.TempDir(): the latter appends the whole test name, and
+	// Linux caps a unix socket path at 108 bytes (/…/openvpn/tun0/management.sock).
+	base := t.TempDir()
+	if work := os.Getenv("PG_OPENVPN_LIVE_WORK"); work != "" {
+		base = filepath.Join(work, "d")
+	}
+	cfg := config.NewTestConfig(base, uuid.New())
 	cfg.OpenVPNExecutablePath = bin
 
-	// The re-exec below must run this very test, not the whole file.
+	// The re-exec below must run this very test, not the whole file. Inside
+	// the namespace TMPDIR points to a short directory outside /tmp, so the
+	// test's own temporary files can still be written while OpenVPN's default
+	// cannot.
 	if os.Getenv("PG_OPENVPN_LIVE_RO_TMP") != "1" {
+		work, err := os.MkdirTemp("/var/tmp", "pg-")
+		if err != nil {
+			t.Fatalf("a work directory outside /tmp: %v", err)
+		}
+		defer os.RemoveAll(work)
 		cmd := exec.Command("unshare", "-m", "sh", "-c",
 			`mount --bind /tmp /tmp && mount -o remount,bind,ro /tmp && exec "$@"`, "sh", os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.v")
-		cmd.Env = append(os.Environ(), "PG_OPENVPN_LIVE_RO_TMP=1", "OPENVPN_BIN="+bin)
+		cmd.Env = append(os.Environ(), "PG_OPENVPN_LIVE_RO_TMP=1", "PG_OPENVPN_LIVE_WORK="+work, "OPENVPN_BIN="+bin, "TMPDIR="+work)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("with a read-only /tmp the server did not come up: %v\n%s", err, out)
 		}
 		return
+	}
+
+	// The point of the test: /tmp must really be read-only here, or the
+	// start below proves nothing.
+	if err := os.WriteFile("/tmp/.pg-openvpn-live-probe", nil, 0o600); err == nil {
+		os.Remove("/tmp/.pg-openvpn-live-probe")
+		t.Fatal("/tmp is writable inside the namespace; the read-only mount did not take effect")
 	}
 
 	began := time.Now()
