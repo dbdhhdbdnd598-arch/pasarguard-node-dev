@@ -246,3 +246,31 @@ func TestManagementPasswordFileIsOwnerOnly(t *testing.T) {
 		t.Fatal("two instances share a management password")
 	}
 }
+
+// When the process dies at once, as OpenVPN does when it rejects its config
+// ("Options error: Temporary directory ... Read-only file system"), the start
+// must fail right away and carry the process's last words. Waiting out the
+// whole management timeout turns a readable error into the panel's "Request
+// timed out", and nothing then says what was wrong.
+func TestStartFailsFastWhenTheProcessDiesAtOnce(t *testing.T) {
+	ovConfig := mustConfig(t, validConfigJSON(t, func(map[string]any, map[string]any) {}))
+	cfg := config.NewTestConfig(t.TempDir(), uuid.New())
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$1\" in --version) echo 'OpenVPN 2.7.10'; exit 1;; esac\necho 'Options error: Temporary directory (--tmp-dir) fails with /tmp: Read-only file system'\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "openvpn"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.OpenVPNExecutablePath = filepath.Join(dir, "openvpn")
+
+	began := time.Now()
+	_, err := New(context.Background(), cfg, ovConfig, nil)
+	if err == nil {
+		t.Fatal("New succeeded although the process exits at once")
+	}
+	if took := time.Since(began); took > managementStartupTimeout/3 {
+		t.Errorf("New took %s; a process that dies at once must fail the start long before %s", took, managementStartupTimeout)
+	}
+	if !strings.Contains(err.Error(), "Temporary directory") {
+		t.Errorf("the error does not carry the process output; got:\n%s", err)
+	}
+}

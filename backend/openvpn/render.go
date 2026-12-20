@@ -28,12 +28,13 @@ var errUnvalidatedInstance = errors.New("openvpn: instance was not produced by N
 // RenderInstance writes the complete OpenVPN server config for one instance.
 // Everything the process needs is in this one file: the four PKI blocks are
 // inline, the management interface is a unix socket protected by a password
-// file. The password itself is never in this text.
+// file, and the temporary directory is the instance's own. The password itself
+// is never in this text.
 //
 // No compression directive is ever written (VORACLE), nor script-security or
 // client-config-dir: clients are authenticated and configured only through
 // the management interface.
-func RenderInstance(inst *InstanceConfig, pki PKI, managementSocket, managementPasswordFile string) (string, error) {
+func RenderInstance(inst *InstanceConfig, pki PKI, managementSocket, managementPasswordFile, tmpDir, dev string) (string, error) {
 	if inst == nil || !inst.Prefix.IsValid() || inst.Dev == "" {
 		return "", errUnvalidatedInstance
 	}
@@ -46,7 +47,7 @@ func RenderInstance(inst *InstanceConfig, pki PKI, managementSocket, managementP
 
 	line("proto %s", inst.Protocol)
 	line("port %d", inst.Port)
-	line("dev %s", inst.Dev)
+	line("dev %s", dev)
 	line("topology subnet")
 	line("server %s %s", inst.Prefix.Addr(), prefixNetmask(inst.Prefix))
 	line("keepalive %d %d", inst.KeepaliveInterval, inst.KeepaliveTimeout)
@@ -71,6 +72,13 @@ func RenderInstance(inst *InstanceConfig, pki PKI, managementSocket, managementP
 	}
 
 	line("management %s unix %s", managementSocket, managementPasswordFile)
+	// OpenVPN writes a temporary file while starting up, in TMPDIR or /tmp.
+	// Wherever that is not writable (a unit with ProtectSystem=strict and no
+	// PrivateTmp, a container with a read-only /tmp) it gives up before the
+	// management socket exists, and the node sees only a process that keeps
+	// dying. The instance directory is writable wherever the node can write
+	// this config, so the process never depends on the system's /tmp.
+	line("tmp-dir %s", tmpDir)
 	line("management-client-auth")
 	line("verify-client-cert none")
 	line("username-as-common-name")

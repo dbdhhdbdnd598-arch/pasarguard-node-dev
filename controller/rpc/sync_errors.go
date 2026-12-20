@@ -27,3 +27,12 @@ func syncUsersError(err error) error {
 	}
 	return err
 }
+
+// startError is what Start answers for err. A backend that does not come up
+// is FailedPrecondition: the server is not in a state to run this start, which
+// is what the panel shows the admin along with the reason. Unavailable and
+// Internal are left alone on purpose: the user sync gives them a meaning of
+// their own (retry the batch, users refused), and a failed start is neither.
+func startError(err error) error {
+	return status.Error(codes.FailedPrecondition, err.Error())
+}

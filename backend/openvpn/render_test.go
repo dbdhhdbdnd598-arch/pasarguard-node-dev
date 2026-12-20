@@ -8,6 +8,7 @@ import (
 const (
 	testSocketPath   = "/var/lib/pg-node/generated/openvpn/instance-0/management.sock"
 	testPasswordFile = "/var/lib/pg-node/generated/openvpn/instance-0/management.pass"
+	testTmpDir       = "/var/lib/pg-node/generated/openvpn/instance-0"
 	testCipherLine   = "cipher AES-256-GCM"
 )
 
@@ -22,7 +23,7 @@ func renderDefault(t *testing.T) string {
 func renderDefaultWithPKI(t *testing.T) (PKI, string) {
 	t.Helper()
 	cfg := mustConfig(t, validConfigJSON(t, func(map[string]any, map[string]any) {}))
-	rendered, err := RenderInstance(cfg.Instances[0], cfg.PKI, testSocketPath, testPasswordFile)
+	rendered, err := RenderInstance(cfg.Instances[0], cfg.PKI, testSocketPath, testPasswordFile, testTmpDir, cfg.Instances[0].Dev)
 	if err != nil {
 		t.Fatalf("RenderInstance: %v", err)
 	}
@@ -98,7 +99,7 @@ func TestRenderedConfigHonoursOptionalSettings(t *testing.T) {
 		i["redirect_gateway"] = true
 		i["tun_mtu"] = 1400
 	}))
-	rendered, err := RenderInstance(cfg.Instances[0], cfg.PKI, testSocketPath, testPasswordFile)
+	rendered, err := RenderInstance(cfg.Instances[0], cfg.PKI, testSocketPath, testPasswordFile, testTmpDir, cfg.Instances[0].Dev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +132,7 @@ func TestRenderedConfigQuotesNothingThatCouldEscape(t *testing.T) {
 		i["tag"] = "edge.case-1"
 		i["dns_servers"] = []any{"8.8.8.8"}
 	}))
-	rendered, err := RenderInstance(cfg.Instances[0], cfg.PKI, testSocketPath, testPasswordFile)
+	rendered, err := RenderInstance(cfg.Instances[0], cfg.PKI, testSocketPath, testPasswordFile, testTmpDir, cfg.Instances[0].Dev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +147,7 @@ func TestRenderedConfigRejectsUnvalidatedInstance(t *testing.T) {
 	// An InstanceConfig that did not come through NewConfig has no Prefix and
 	// must not render: the renderer trusts its input.
 	inst := &InstanceConfig{Tag: "x", Protocol: "udp", Port: 1194, Network: "10.8.0.0/24"}
-	if _, err := RenderInstance(inst, PKI{}, testSocketPath, testPasswordFile); err == nil {
+	if _, err := RenderInstance(inst, PKI{}, testSocketPath, testPasswordFile, testTmpDir, "tun0"); err == nil {
 		t.Fatal("RenderInstance rendered an instance NewConfig never validated")
 	}
 }
@@ -166,5 +167,19 @@ func TestRenderedConfigEmbedsEveryPKIBlockInline(t *testing.T) {
 	}
 	if strings.Count(rendered, "-----BEGIN") != 4 {
 		t.Errorf("expected exactly 4 PEM blocks, got %d", strings.Count(rendered, "-----BEGIN"))
+	}
+}
+
+// OpenVPN writes a temporary file when it starts up, in TMPDIR or /tmp. Under
+// a systemd unit with ProtectSystem=strict and no PrivateTmp, in a container
+// with a read-only /tmp, or wherever TMPDIR points somewhere unwritable, that
+// is fatal before the management socket exists: "Options error: Temporary
+// directory (--tmp-dir) fails with '/tmp': Read-only file system". The config
+// therefore names the instance's own directory, which is writable wherever the
+// node itself can write its config.
+func TestRenderedConfigNamesItsOwnTmpDir(t *testing.T) {
+	rendered := renderDefault(t)
+	if want := "tmp-dir " + testTmpDir + "\n"; !strings.Contains(rendered, want) {
+		t.Errorf("rendered config lacks %q:\n%s", want, rendered)
 	}
 }

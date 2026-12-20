@@ -44,3 +44,22 @@ func TestSyncErrorCodes(t *testing.T) {
 		t.Errorf("SyncUsers answered a retry-later error as %s %q, want Unavailable %q", got.Code(), got.Message(), busy.Error())
 	}
 }
+
+// A refused Start reaches the panel with the node's reason intact and a code
+// of its own, not Unknown (which tells an admin nothing) and not one of the
+// codes the user sync reads a meaning into.
+func TestStartErrorKeepsTheReasonWithItsOwnCode(t *testing.T) {
+	reason := `instance "OpenVPN": the process exited before its management interface came up; recent output:
+Options error: Temporary directory (--tmp-dir) fails with '/tmp': Read-only file system`
+	err := startError(errors.New(reason))
+	st, ok := status.FromError(err)
+	if !ok {
+		t.Fatalf("not a gRPC status: %v", err)
+	}
+	if st.Code() != codes.FailedPrecondition {
+		t.Errorf("code = %v, want FailedPrecondition", st.Code())
+	}
+	if st.Message() != reason {
+		t.Errorf("the reason must reach the panel verbatim; got %q", st.Message())
+	}
+}

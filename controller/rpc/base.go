@@ -11,7 +11,7 @@ func (s *Service) Start(ctx context.Context, data *common.Backend) (*common.Base
 	defer s.UnlockControl()
 
 	if err := s.StartOrAttach(ctx, data); err != nil {
-		return nil, err
+		return nil, startError(err)
 	}
 
 	return s.BaseInfoResponse(), nil

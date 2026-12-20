@@ -277,3 +277,62 @@ func nftHasRule(network string) bool {
 	out, err := exec.Command("nft", "list", "table", nftTableFamily, nftTableName).CombinedOutput()
 	return err == nil && strings.Contains(string(out), network) && strings.Contains(string(out), "masquerade")
 }
+
+// The server must not depend on the system's /tmp. OpenVPN writes a temporary
+// file there while starting (it does not consult TMPDIR for this), and
+// wherever /tmp is not writable (a unit with ProtectSystem=strict and no
+// PrivateTmp, a container with a read-only /tmp) it exits at once, before its
+// management interface exists. This is the failure the node's own config used
+// to cause by leaving tmp-dir to OpenVPN's default.
+//
+// The read-only /tmp is made with a private mount namespace, so the runner's
+// own /tmp is untouched; inside it the backend itself still has to write its
+// config, which lives under the test's own directory, not /tmp.
+func TestLiveServerStartsWithReadOnlyTmp(t *testing.T) {
+	bin := requireLive(t)
+	if _, err := exec.LookPath("unshare"); err != nil {
+		t.Skip("unshare is not available to make /tmp read-only")
+	}
+	// Can this runner create a mount namespace at all? If not, the test
+	// cannot make /tmp read-only and must say so rather than pass blind.
+	probe := exec.Command("unshare", "-m", "true")
+	if err := probe.Run(); err != nil {
+		t.Skipf("cannot create a mount namespace here, so /tmp cannot be made read-only: %v", err)
+	}
+	port := freeUDPPort(t)
+	pki := livePKI(t, bin)
+
+	ovConfig, err := NewConfig(liveConfigJSON(t, port, "10.254.254.0/24", pki))
+	if err != nil {
+		t.Fatalf("NewConfig: %v", err)
+	}
+	cfg := config.NewTestConfig(t.TempDir(), uuid.New())
+	cfg.OpenVPNExecutablePath = bin
+
+	// The re-exec below must run this very test, not the whole file.
+	if os.Getenv("PG_OPENVPN_LIVE_RO_TMP") != "1" {
+		cmd := exec.Command("unshare", "-m", "sh", "-c",
+			`mount --bind /tmp /tmp && mount -o remount,bind,ro /tmp && exec "$@"`, "sh", os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.v")
+		cmd.Env = append(os.Environ(), "PG_OPENVPN_LIVE_RO_TMP=1", "OPENVPN_BIN="+bin)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("with a read-only /tmp the server did not come up: %v\n%s", err, out)
+		}
+		return
+	}
+
+	began := time.Now()
+	b, err := New(context.Background(), cfg, ovConfig, nil)
+	if err != nil {
+		t.Fatalf("New with a read-only /tmp: %v", err)
+	}
+	defer b.Shutdown()
+	if !b.Started() {
+		t.Fatal("backend did not start")
+	}
+	// A start that only looks slow is how this failure used to reach the
+	// panel: a timeout with no reason.
+	if took := time.Since(began); took > managementStartupTimeout/3 {
+		t.Errorf("start took %s with a read-only /tmp", took)
+	}
+}

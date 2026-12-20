@@ -24,6 +24,7 @@ const (
 	// managementStartupTimeout bounds the wait for an instance's management
 	// interface after its process starts.
 	managementStartupTimeout = 15 * time.Second
+
 	// openVPNVersionTimeout bounds `openvpn --version`.
 	openVPNVersionTimeout = 10 * time.Second
 	// instanceDirMode and secretFileMode hold the management password and
@@ -31,6 +32,10 @@ const (
 	instanceDirMode = 0o700
 	secretFileMode  = 0o600
 )
+
+// errProcessExited marks a start that ended because the process exited before
+// its management interface came up.
+var errProcessExited = errors.New("the process exited before its management interface came up")
 
 var (
 	errNotStarted     = errors.New("openvpn backend is not started")
@@ -76,6 +81,7 @@ type OpenVPN struct {
 // client, and the files only it uses.
 type instance struct {
 	cfg        *InstanceConfig
+	dev        string
 	dir        string
 	configPath string
 	socketPath string
@@ -145,12 +151,17 @@ func New(ctx context.Context, cfg *config.Config, ovConfig *Config, users []*com
 	credentials, _ := credentialsFromUsers(users)
 	b.auth.Replace(credentials)
 
-	for _, inst := range ovConfig.Instances {
+	// Pick the tun devices once, before any instance starts: the directory
+	// and socket names stay stable per tag, and two nodes on one server do
+	// not collide on tun0.
+	devices := pickTunDevices(sysClassNet, len(ovConfig.Instances), existingTunDevices)
+	for idx, inst := range ovConfig.Instances {
 		i, err := newInstance(inst, ovConfig.PKI, baseDir)
 		if err != nil {
 			b.Shutdown()
 			return nil, err
 		}
+		i.dev = devices[idx]
 		b.instances = append(b.instances, i)
 	}
 
@@ -258,7 +269,7 @@ func (b *OpenVPN) startInstance(ctx context.Context, inst *instance) error {
 		return fmt.Errorf("instance %q: %w", inst.cfg.Tag, err)
 	}
 
-	proc, err := startProcess(b.cfg.OpenVPNExecutablePath, inst.configPath, inst.dir, inst.cfg.Dev, b.logs)
+	proc, err := startProcess(b.cfg.OpenVPNExecutablePath, inst.configPath, inst.dir, inst.dev, b.logs)
 	if err != nil {
 		return fmt.Errorf("instance %q: %w", inst.cfg.Tag, err)
 	}
@@ -268,11 +279,28 @@ func (b *OpenVPN) startInstance(ctx context.Context, inst *instance) error {
 	management.SetSessionCounter(b.sessionsOf)
 	// Bound the wait even for a caller with no deadline (the supervisor's
 	// lifetime context), so an instance whose interface never comes up
-	// cannot hold the sync lock forever.
+	// cannot hold the sync lock forever. A process that exits ends the wait
+	// at once: the interface of a dead process never comes up, and holding
+	// the lock for the rest of the timeout only turns a readable error into
+	// the panel's "Request timed out".
 	connectCtx, cancel := context.WithTimeout(ctx, managementStartupTimeout)
 	defer cancel()
-	if err := management.Connect(connectCtx); err != nil {
+	connectErr := make(chan error, 1)
+	go func() { connectErr <- management.Connect(connectCtx) }()
+	select {
+	case err = <-connectErr:
+	case <-proc.waitDone:
+		// The connect goroutine is still retrying a socket that will never
+		// exist; closing the client ends it.
+		management.Close()
+		<-connectErr
+		err = errProcessExited
+	case <-connectCtx.Done():
+		err = fmt.Errorf("management interface not ready: %w", connectCtx.Err())
+	}
+	if err != nil {
 		proc.stop()
+		management.Close()
 		return fmt.Errorf("instance %q: management interface: %w; recent output:\n%s",
 			inst.cfg.Tag, err, strings.Join(proc.tail(10), "\n"))
 	}
@@ -281,14 +309,14 @@ func (b *OpenVPN) startInstance(ctx context.Context, inst *instance) error {
 	// The tun device exists once the process is up, so the forward rules
 	// can name it.
 	inst.hostRouting = applyHostRouting(newHostRoutingPlan(
-		[]string{inst.cfg.Network}, inst.cfg.Dev, b.egressInterface(), newHostRoutingOwnerID(inst.cfg.Dev)))
+		[]string{inst.cfg.Network}, inst.dev, b.egressInterface(), newHostRoutingOwnerID(inst.dev)))
 	return nil
 }
 
 // writeInstanceFiles renders the config and writes the password file.
 func writeInstanceFiles(inst *instance, pki PKI) error {
 	passwordPath := inst.passwordPath()
-	rendered, err := RenderInstance(inst.cfg, pki, inst.socketPath, passwordPath)
+	rendered, err := RenderInstance(inst.cfg, pki, inst.socketPath, passwordPath, inst.dir, inst.dev)
 	if err != nil {
 		return err
 	}

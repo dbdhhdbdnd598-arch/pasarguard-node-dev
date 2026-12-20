@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -430,5 +431,32 @@ func TestGRPC_KeepAliveTimeout(t *testing.T) {
 		log.Println("info error: ", err)
 	} else {
 		t.Fatal("expected session ID error")
+	}
+}
+
+// A Start the node refuses must reach the panel as a proper gRPC status with
+// the node's reason in its message. The panel shows that message to the admin;
+// a bare Go error reaches it as "Unknown" with nothing to act on, and the
+// admin is left to guess between a bad config, a missing tun device and a
+// read-only /tmp.
+func TestGRPC_StartRefusalCarriesTheReason(t *testing.T) {
+	ctx, cancel := context.WithTimeout(sharedTestCtx.ctxWithSession, 5*time.Second)
+	defer cancel()
+	_, err := sharedTestCtx.client.Start(ctx, &common.Backend{
+		Type:   common.BackendType_OPEN_VPN,
+		Config: `{"instances": []}`,
+	})
+	if err == nil {
+		t.Fatal("Start accepted an OpenVPN config with no instances")
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		t.Fatalf("the error is not a gRPC status: %v", err)
+	}
+	if st.Code() == codes.Unknown {
+		t.Errorf("a refused Start must not reach the panel as Unknown: %v", st.Code())
+	}
+	if !strings.Contains(st.Message(), "instance") {
+		t.Errorf("the status message does not say why; got %q", st.Message())
 	}
 }
