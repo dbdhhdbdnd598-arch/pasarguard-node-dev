@@ -2,7 +2,7 @@ name: Test Installers
 
 on:
   push:
-    branches: ['dev', 'main']
+    branches: ['dev', 'main', 'openvpn']
     paths: ['install-node.sh', 'install-panel.sh', 'pasarguard-command.sh', 'test-installer.sh', 'test-install-panel.sh', '.github/workflows/test-installers.yml']
   pull_request:
     paths: ['install-node.sh', 'install-panel.sh', 'pasarguard-command.sh', 'test-install-panel.sh', 'pasarguard-command.sh', 'test-installer.sh', '.github/workflows/test-installers.yml']

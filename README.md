@@ -1,7 +1,7 @@
 # PasarGuard node and installers (dev build)
 
-The [PasarGuard](https://github.com/PasarGuard) node from the `dev` branch (Xray, WireGuard and the Telegram
-proxy/MTProto), plus the install scripts for the node and for the [panel](https://github.com/dbdhhdbdnd598-arch/pasarguard-panel-dev).
+The [PasarGuard](https://github.com/PasarGuard) node from the `openvpn` branch (Xray, WireGuard, the Telegram
+proxy/MTProto and OpenVPN), plus the install scripts for the node and for the [panel](https://github.com/dbdhhdbdnd598-arch/pasarguard-panel-dev).
 Everything here is public: the code, the Docker images and the downloads. No account, token or sign-in is needed.
 
 ## Install
@@ -9,7 +9,7 @@ Everything here is public: the code, the Docker images and the downloads. No acc
 **Node**: works on any fresh Ubuntu/Debian server, with or without Docker.
 
 ```
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-node.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/openvpn/install-node.sh)"
 ```
 
 It prints one line starting with `pasarguard://`. In the panel open **Nodes › Create Node**, paste it, choose a
@@ -37,20 +37,39 @@ Do not use the stock installer for this panel: it installs the image without My 
 
 ## Docker images
 
-Both are public and multi-arch (amd64, arm64), rebuilt on every push:
+Both are public and multi-arch (amd64, arm64), rebuilt on every push. The OpenVPN build has its own tag:
 
 ```
-docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-node-dev:dev
+docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-node-dev:openvpn
 docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev
 ```
+
+An OpenVPN node needs `NET_ADMIN` and the host's `/dev/net/tun` to create its tunnel interfaces, so it does not
+work inside a container that forbids them. `docker-compose.yml` grants both (`cap_add` and `devices`); a host that
+cannot provide the tun device, such as some restricted VPS or containers, cannot run OpenVPN.
 
 ## Notes
 
 - The connection string carries the node's API key: keep it private.
 - The node installer refuses to run when a node is already running on the server.
 - On a server that cannot run Docker (some LXC containers), use the node installer: it installs the node as a
-  systemd service instead.
+  systemd service instead. The service runs with exactly the capabilities its backends need (`NET_ADMIN`, and
+  `/dev/net/tun` for OpenVPN); the host must allow both, which most LXC containers do but some forbid.
 - The panel installer needs Docker. On a server without it, the official installer installs Docker first.
+
+## Updating a node installed without Docker
+
+An earlier version of the installer wrote a systemd unit without the capability grant, so WireGuard did not
+work on that node and OpenVPN could not. The installer refuses to run while the service is active, so to give an
+existing node the new unit:
+
+```
+sudo systemctl stop pg-node
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/openvpn/install-node.sh)"
+```
+
+The installer starts the service itself when it is done and keeps the node's API key and certificate, so the
+panel keeps seeing the same node. `pg-node connection-string` prints the same line as before.
 
 ## Files
 

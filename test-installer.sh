@@ -79,7 +79,8 @@ sed \
 # an absolute path must be in this allowlist of harmless ones. If a substitution is ever dropped, the copy must not
 # run rather than write into the real system.
 #    /dev/null, /proc/sys/kernel/random/uuid   read-only, no side effect
-ALLOWED='^(/dev/null|/proc/sys/kernel/random/uuid)$'
+#    /dev/net/tun   only named in the unit's DeviceAllow, for systemd; never opened here
+ALLOWED='^(/dev/null|/proc/sys/kernel/random/uuid|/dev/net/tun)$'
 # "https://host/..." yields the token "//host/...": a URL, never a file path. "-subj /CN=x" and sed's "s#…#…#p" likewise.
 not_a_path='^(//|/CN|/p$|/$)'
 leaks=$(grep -vE '^\s*#' "$WORK/installer.sh" | grep -oE '(^|[^A-Za-z0-9_$/{])/[A-Za-z0-9_./-]+' | sed -E 's/^[^/]*//' | sed -E 's#/$##' | grep -vE "^$ROOT" | grep -vE "$not_a_path" | grep -vE "$ALLOWED" | sort -u)
@@ -118,7 +119,39 @@ done
   [ "$(grep -c '^API_KEY=' "$ENVF")" = 1 ] || fail "API_KEY appears more than once in the env file"
 }
 
-[ -f "$ROOT/etc/systemd/system/pg-node.service" ] && ok "service unit written" || fail "service unit not written"
+UNIT=$ROOT/etc/systemd/system/pg-node.service
+[ -f "$UNIT" ] && ok "service unit written" || fail "service unit not written"
+
+# The node runs as root under NoNewPrivileges, so it only has what the unit grants explicitly.
+# WireGuard (wgctrl over netlink, ip, nft) needs NET_ADMIN; OpenVPN needs NET_ADMIN and /dev/net/tun.
+setting() { sed -n "s/^$1=//p" "$UNIT" 2>/dev/null; }
+case " $(setting AmbientCapabilities) " in
+  *" CAP_NET_ADMIN "*) ok "unit grants CAP_NET_ADMIN (WireGuard and OpenVPN)" ;;
+  *) fail "unit does not grant CAP_NET_ADMIN: AmbientCapabilities=$(setting AmbientCapabilities)" ;;
+esac
+# Nothing opens a raw socket, so NET_RAW is not granted; the bounding set may not be wider than the grant.
+bounding=$(setting CapabilityBoundingSet)
+case " $bounding " in
+  *" CAP_NET_RAW "*|*" CAP_SYS_ADMIN "*) fail "unit grants a capability no backend needs: $bounding" ;;
+  *) ok "bounding set holds only what the backends need: $bounding" ;;
+esac
+[ "$(setting AmbientCapabilities)" = "$bounding" ] && ok "ambient grant and bounding set are the same set" || fail "ambient grant '$(setting AmbientCapabilities)' differs from bounding set '$bounding'"
+[ "$(setting DeviceAllow)" = "/dev/net/tun rw" ] && ok "unit allows /dev/net/tun (OpenVPN)" || fail "unit does not allow /dev/net/tun: DeviceAllow=$(setting DeviceAllow)"
+[ "$(setting NoNewPrivileges)" = true ] && ok "unit keeps NoNewPrivileges" || fail "unit lost NoNewPrivileges"
+[ "$(setting PrivateTmp)" = true ] && ok "unit keeps PrivateTmp" || fail "unit lost PrivateTmp"
+[ "$(setting ProtectSystem)" = strict ] && ok "unit keeps ProtectSystem=strict" || fail "unit lost ProtectSystem=strict"
+
+# Every path the unit makes writable must exist once the installer is done: systemd refuses to start a
+# service whose ReadWritePaths entry is missing, and the sandbox copy must leave nothing behind elsewhere.
+rwpaths=$(sed -n 's/^ReadWritePaths=//p' "$UNIT" 2>/dev/null)
+[ -n "$rwpaths" ] || fail "unit has no ReadWritePaths"
+for p in $rwpaths; do
+  if [ -d "$p" ]; then ok "ReadWritePaths entry exists: $p"; else fail "ReadWritePaths entry is not a directory after the install: $p"; fi
+done
+# OpenVPN's management socket and runtime files live under the generated-config path, so it must be
+# inside a directory the unit makes writable.
+grep -q "^GENERATED_CONFIG_PATH=$ROOT/var/lib/pg-node/generated$" "$ENVF" && ok "generated-config path points into the writable data directory" || fail "GENERATED_CONFIG_PATH is not under the data directory"
+
 grep -q "daemon-reload" "$WORK/log" && ok "systemd reloaded" || fail "systemd not reloaded"
 grep -q "enable pg-node" "$WORK/log" && ok "service enabled" || fail "service not enabled"
 grep -q "restart pg-node" "$WORK/log" && ok "service restarted (stub)" || fail "service not restarted"
@@ -160,6 +193,35 @@ PY
 fi
 
 grep -q "A NODE BINARY WAS EXECUTED" "$WORK/log" && fail "a node binary was executed" || ok "no node binary was executed"
+
+# OpenVPN is a system package next to the node, as its backend drives the openvpn binary directly.
+apt_line=$(grep -E '^apt-get install' "$WORK/log" | tail -1)
+case " $apt_line " in
+  *" openvpn "*) ok "apt install line includes openvpn" ;;
+  *) fail "apt install line does not include openvpn: $apt_line" ;;
+esac
+
+# The installer fetches the build of its own branch, never the release `main` serves. The release is one
+# variable with a default, so the merged version switches it in one place.
+installer_release=$(sed -n 's/^VERSION="\${PG_NODE_VERSION:-\(.*\)}"$/\1/p' "$WORK/installer.sh")
+[ "$installer_release" = node-openvpn ] && ok "installer downloads from the node-openvpn release" || fail "installer release default is '$installer_release', expected node-openvpn"
+grep -q "/releases/download/node-openvpn/pasarguard-node-linux-" "$WORK/log" && ok "the download URL names the node-openvpn release" || fail "the download URL does not name the node-openvpn release"
+grep -q "/releases/download/node-dev/" "$WORK/log" && fail "the installer still downloads from node-dev" || ok "nothing was fetched from the node-dev release"
+
+# Re-running the installer on an existing node (after stopping the service) must keep the API key and certificate
+# while replacing the systemd unit, so a node installed by an earlier version upgrades cleanly.
+if [ "$RC" -eq 0 ]; then
+  old_key=$(sed -n 's/^API_KEY=//p' "$ENVF")
+  old_cert_sha=$(sha256sum "$CERT" | awk '{print $1}')
+  printf 'OLD UNIT WITHOUT CAPABILITIES\n' > "$UNIT"
+  rm -f "$WORK/service-up"
+  PATH="$BIN:$PATH" STUB_LOG="$WORK/log" bash "$WORK/installer.sh" >/dev/null 2>&1
+  rerun_rc=$?
+  [ "$rerun_rc" -eq 0 ] && ok "re-running the installer on an existing node succeeds" || fail "re-running the installer exited with $rerun_rc"
+  [ "$(sed -n 's/^API_KEY=//p' "$ENVF")" = "$old_key" ] && ok "re-run keeps the existing API key" || fail "re-run changed the API key"
+  [ "$(sha256sum "$CERT" | awk '{print $1}')" = "$old_cert_sha" ] && ok "re-run keeps the existing certificate" || fail "re-run replaced the certificate"
+  grep -q '^AmbientCapabilities=.*CAP_NET_ADMIN' "$UNIT" && ok "re-run replaces the old systemd unit with the new one" || fail "re-run did not upgrade the systemd unit"
+fi
 rm -rf "$WORK"
 echo
 if [ "$FAILED" -eq 0 ]; then echo "ALL ASSERTIONS PASSED"; else echo "$FAILED ASSERTION(S) FAILED"; fi

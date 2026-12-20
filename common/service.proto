@@ -17,6 +17,7 @@ enum BackendType {
   XRAY = 0;
   WIREGUARD = 1;
   MTPROTO = 2;
+  OPEN_VPN = 3;
 }
 
 message Backend {
@@ -153,6 +154,13 @@ message Mtproto {
     // for the xray and wireguard backends; telemt must not enforce them.
 }
 
+message OpenVpnUser {
+    string username = 1;
+    string password = 2;
+    // Concurrent OpenVPN sessions this user may hold; 0 means unlimited.
+    uint32 max_concurrent_connections = 3;
+}
+
 message Proxy {
     Vmess vmess = 1;
     Vless vless = 2;
@@ -162,6 +170,7 @@ message Proxy {
     Hysteria hysteria = 6;
     Masque masque = 7;
     Mtproto mtproto = 8;
+    OpenVpnUser open_vpn = 9;
 }
 
 message User {

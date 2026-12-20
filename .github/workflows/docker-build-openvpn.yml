@@ -1,0 +1,148 @@
+name: Build and Push OpenVPN Image
+
+on:
+  push:
+    branches: ['openvpn']
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/${{ github.repository_owner }}/pasarguard-node-dev
+  RELEASE_TAG: node-openvpn
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Compute short sha
+        id: vars
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      # Only the openvpn tag: the client's production node pulls :dev, which this branch must never rebuild.
+      - name: Build and push multi-arch Docker image
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:openvpn
+            ${{ env.IMAGE }}:openvpn-sha-${{ steps.vars.outputs.short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # The node also installs without Docker (small VPS, LXC containers): publish the binaries from the image
+  # as plain archives, so the installer can fetch one file and verify it. The archives and the release carry the
+  # openvpn tag only; the "node-dev" release the `main` installer downloads from is never named here.
+  node-archive:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            asset: pasarguard-node-linux-amd64.tar.gz
+          - arch: arm64
+            asset: pasarguard-node-linux-arm64.tar.gz
+    steps:
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract the binaries from the ${{ matrix.arch }} image
+        run: |
+          set -euo pipefail
+          image="${IMAGE}@${DIGEST}"
+          cid=$(docker create --platform "linux/${{ matrix.arch }}" "$image")
+          mkdir -p out
+          docker cp "$cid:/app/main" out/main
+          docker cp "$cid:/usr/local/bin/xray" out/xray
+          docker cp "$cid:/usr/local/bin/telemt" out/telemt
+          docker cp "$cid:/usr/local/share/xray/geoip.dat" out/geoip.dat
+          docker cp "$cid:/usr/local/share/xray/geosite.dat" out/geosite.dat
+          docker rm "$cid" >/dev/null
+          chmod 755 out/main out/xray out/telemt
+          tar -C out -czf "${{ matrix.asset }}" main xray telemt geoip.dat geosite.dat
+          sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+          cat "${{ matrix.asset }}.sha256"
+        env:
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
+
+      - name: Upload the archive as a workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: node-archive-${{ matrix.arch }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+          retention-days: 1
+
+  release:
+    needs: [build-and-push, node-archive]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download both archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: node-archive-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish them on the rolling "node-openvpn" release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cat > dist/BUILD_INFO.txt <<EOF
+          commit:   ${GITHUB_SHA}
+          built at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          image:    ${IMAGE}@${DIGEST}
+          archives: pasarguard-node-linux-amd64.tar.gz, pasarguard-node-linux-arm64.tar.gz
+          each <archive>.sha256 holds the checksum of the archive next to it
+          EOF
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "PasarGuard node ($RELEASE_TAG, rolling)" \
+              --notes-file dist/BUILD_INFO.txt \
+              --prerelease --latest=false
+          fi
+          # Replace only this workflow's own four files on this release. The release is the one RELEASE_TAG names,
+          # which is never "node-dev": that release belongs to the dev/main build and the client's installer reads it.
+          for asset in pasarguard-node-linux-amd64.tar.gz pasarguard-node-linux-amd64.tar.gz.sha256 \
+                       pasarguard-node-linux-arm64.tar.gz pasarguard-node-linux-arm64.tar.gz.sha256; do
+            gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true
+          done
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            dist/pasarguard-node-linux-amd64.tar.gz dist/pasarguard-node-linux-amd64.tar.gz.sha256 \
+            dist/pasarguard-node-linux-arm64.tar.gz dist/pasarguard-node-linux-arm64.tar.gz.sha256 \
+            --clobber
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file dist/BUILD_INFO.txt
