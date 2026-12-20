@@ -204,9 +204,8 @@ esac
 # The installer fetches the build of its own branch, never the release `main` serves. The release is one
 # variable with a default, so the merged version switches it in one place.
 installer_release=$(sed -n 's/^VERSION="\${PG_NODE_VERSION:-\(.*\)}"$/\1/p' "$WORK/installer.sh")
-[ "$installer_release" = node-openvpn ] && ok "installer downloads from the node-openvpn release" || fail "installer release default is '$installer_release', expected node-openvpn"
-grep -q "/releases/download/node-openvpn/pasarguard-node-linux-" "$WORK/log" && ok "the download URL names the node-openvpn release" || fail "the download URL does not name the node-openvpn release"
-grep -q "/releases/download/node-dev/" "$WORK/log" && fail "the installer still downloads from node-dev" || ok "nothing was fetched from the node-dev release"
+[ "$installer_release" = node-dev ] && ok "installer downloads from the node-dev release" || fail "installer release default is '$installer_release', expected node-dev"
+grep -q "/releases/download/node-dev/pasarguard-node-linux-" "$WORK/log" && ok "the download URL names the node-dev release" || fail "the download URL does not name the node-dev release"
 
 # Re-running the installer on an existing node (after stopping the service) must keep the API key and certificate
 # while replacing the systemd unit, so a node installed by an earlier version upgrades cleanly.

@@ -7,7 +7,7 @@
 #
 # Works on a plain server and inside an unprivileged LXC/OpenVZ container: no Docker, no kernel modules.
 #
-#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/openvpn/install-node.sh)"
+#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-node.sh)"
 #
 # The connection string can be shown again later with:  pg-node connection-string
 
@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO="${PG_NODE_REPO:-dbdhhdbdnd598-arch/pasarguard-node-dev}"
 # The release this installer downloads is built from the branch that serves it.
-VERSION="${PG_NODE_VERSION:-node-openvpn}"
+VERSION="${PG_NODE_VERSION:-node-dev}"
 SERVICE_PORT="${PG_NODE_SERVICE_PORT:-62050}"
 INSTALL_DIR=/usr/local/lib/pg-node
 ASSETS_DIR=/usr/local/share/pg-node
