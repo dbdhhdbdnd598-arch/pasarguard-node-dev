@@ -19,9 +19,18 @@ func prefixNetmask(prefix netip.Prefix) string {
 	return netip.AddrFrom4(mask).String()
 }
 
-// serverConfigVersion is the verbosity OpenVPN logs at. 3 shows connection
-// outcomes without per-packet noise.
+// serverConfigVersion is the verbosity OpenVPN logs at when the admin set
+// none. 3 shows connection outcomes without per-packet noise.
 const serverConfigVersion = 3
+
+// serverVerb is the log level written into the config: the one the admin
+// set, else serverConfigVersion.
+func serverVerb(inst *InstanceConfig) int {
+	if inst.Verb > 0 {
+		return inst.Verb
+	}
+	return serverConfigVersion
+}
 
 var errUnvalidatedInstance = errors.New("openvpn: instance was not produced by NewConfig")
 
@@ -64,6 +73,30 @@ func RenderInstance(inst *InstanceConfig, pki PKI, managementSocket, managementP
 	if inst.TunMTU > 0 {
 		line("tun-mtu %d", inst.TunMTU)
 	}
+
+	// The server-side settings, each as the directive of the same name and
+	// only when set. tcp-nodelay is written unless the admin turned it off.
+	if inst.ClientToClient {
+		line("client-to-client")
+	}
+	if tcpNodelay(inst) {
+		line("tcp-nodelay")
+	}
+	if inst.RenegSec > 0 {
+		line("reneg-sec %d", inst.RenegSec)
+	}
+	if inst.Sndbuf > 0 {
+		line("sndbuf %d", inst.Sndbuf)
+	}
+	if inst.Rcvbuf > 0 {
+		line("rcvbuf %d", inst.Rcvbuf)
+	}
+	if inst.TLSVersionMin != "" {
+		line("tls-version-min %s", inst.TLSVersionMin)
+	}
+	if len(inst.TLSGroups) > 0 {
+		line("tls-groups %s", strings.Join(inst.TLSGroups, ":"))
+	}
 	if inst.RedirectGateway {
 		line(`push "redirect-gateway def1 bypass-dhcp"`)
 	}
@@ -96,6 +129,6 @@ func RenderInstance(inst *InstanceConfig, pki PKI, managementSocket, managementP
 	b.WriteString(pki.TLSCryptKey)
 	line("</tls-crypt>")
 
-	line("verb %d", serverConfigVersion)
+	line("verb %d", serverVerb(inst))
 	return b.String(), nil
 }

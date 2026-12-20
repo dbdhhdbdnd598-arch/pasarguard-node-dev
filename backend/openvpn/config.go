@@ -49,6 +49,25 @@ type InstanceConfig struct {
 	// TunMTU is left to OpenVPN's default (1500) when 0.
 	TunMTU int `json:"tun_mtu,omitempty"`
 
+	// The server-side settings below are written into server.conf as the
+	// directives of the same name. Zero and false mean "not written".
+	ClientToClient bool `json:"client_to_client,omitempty"`
+	// TCPNodelay is a pointer because its default is ON, and a bool cannot
+	// tell "off" from "not sent". Nil (an older panel, or the admin leaving
+	// it alone) is on: the directive only lowers latency on tcp, and OpenVPN
+	// accepts it on udp without effect.
+	TCPNodelay *bool `json:"tcp_nodelay,omitempty"`
+	// RenegSec, Sndbuf and Rcvbuf are 0 when unset.
+	RenegSec int `json:"reneg_sec,omitempty"`
+	Sndbuf   int `json:"sndbuf,omitempty"`
+	Rcvbuf   int `json:"rcvbuf,omitempty"`
+	// Verb is the server's own log level; defaultVerb when unset.
+	Verb int `json:"verb,omitempty"`
+	// TLSVersionMin and TLSGroups harden the TLS handshake; empty when unset,
+	// which leaves OpenVPN's defaults.
+	TLSVersionMin string   `json:"tls_version_min,omitempty"`
+	TLSGroups     []string `json:"tls_groups,omitempty"`
+
 	// KeepaliveInterval and KeepaliveTimeout are the parsed keepalive pair.
 	KeepaliveInterval int
 	KeepaliveTimeout  int
@@ -64,9 +83,15 @@ const (
 	defaultKeepalive = "10 60"
 	minTunMTU        = 576
 	maxTunMTU        = 9000
-	minPrefixBits    = 24 // at least 254 client addresses
-	maxPrefixBits    = 30
-	maxInstances     = 16
+	// Socket buffers and renegotiation: the bounds OpenVPN and a sane server
+	// config stay within.
+	minSocketBuffer = 65536
+	maxSocketBuffer = 1 << 24
+	maxRenegSec     = 86400
+	defaultVerb     = 3
+	minPrefixBits   = 24 // at least 254 client addresses
+	maxPrefixBits   = 30
+	maxInstances    = 16
 )
 
 // allowedCiphers and allowedAuths are the only values the panel may choose.
@@ -77,6 +102,14 @@ var (
 	allowedAuths   = []string{"SHA256", "SHA384", "SHA512"}
 
 	validTagPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+	// allowedTLSVersionsMin and allowedTLSGroups are written verbatim after
+	// matching exactly. 1.0 and 1.1 are left out on purpose: OpenVPN itself
+	// warns they lower security, and the curves are the modern ones OpenSSL
+	// knows under these names (an unknown one fails the handshake at run time,
+	// which is why it must be refused here).
+	allowedTLSVersionsMin = []string{"1.2", "1.3"}
+	allowedTLSGroups      = []string{"X25519", "X448", "secp256r1", "secp384r1", "secp521r1", "prime256v1", "brainpoolP256r1", "brainpoolP384r1", "brainpoolP512r1"}
 )
 
 var (
@@ -218,8 +251,46 @@ func validateInstance(inst *InstanceConfig, tags map[string]struct{}, ports map[
 			return fmt.Errorf("%s holds %q, which is not an IP address", field("dns_servers"), dns)
 		}
 	}
+	return validateServerSettings(inst, field)
+}
 
+// validateServerSettings checks the server-side settings that are written
+// into server.conf as the directives of the same name: the bounds, and the
+// two lists whose values must be known before they are written.
+func validateServerSettings(inst *InstanceConfig, field func(string) string) error {
+	if inst.RenegSec < 0 || inst.RenegSec > maxRenegSec {
+		return fmt.Errorf("%s must be an integer between 0 and %d, got %d", field("reneg_sec"), maxRenegSec, inst.RenegSec)
+	}
+	for name, value := range map[string]int{"sndbuf": inst.Sndbuf, "rcvbuf": inst.Rcvbuf} {
+		if value != 0 && (value < minSocketBuffer || value > maxSocketBuffer) {
+			return fmt.Errorf("%s must be an integer between %d and %d, or 0 to leave it to the system, got %d", field(name), minSocketBuffer, maxSocketBuffer, value)
+		}
+	}
+	if inst.Verb < 0 || inst.Verb > 11 {
+		return fmt.Errorf("%s must be an integer between 0 and 11, got %d", field("verb"), inst.Verb)
+	}
+	if v := strings.TrimSpace(inst.TLSVersionMin); v != "" {
+		if !slices.Contains(allowedTLSVersionsMin, v) {
+			return fmt.Errorf("%s must be one of %s, got %q", field("tls_version_min"), strings.Join(allowedTLSVersionsMin, ", "), v)
+		}
+		inst.TLSVersionMin = v
+	}
+	for _, group := range inst.TLSGroups {
+		if !slices.Contains(allowedTLSGroups, strings.TrimSpace(group)) {
+			return fmt.Errorf("%s holds %q; the known groups are %s", field("tls_groups"), group, strings.Join(allowedTLSGroups, ", "))
+		}
+	}
+
+	if inst.Verb == 0 {
+		inst.Verb = defaultVerb
+	}
 	return nil
+}
+
+// tcpNodelay reports whether tcp-nodelay is written: on unless the admin
+// turned it off.
+func tcpNodelay(inst *InstanceConfig) bool {
+	return inst.TCPNodelay == nil || *inst.TCPNodelay
 }
 
 // parseNetwork accepts a proper IPv4 CIDR: a network address with no host

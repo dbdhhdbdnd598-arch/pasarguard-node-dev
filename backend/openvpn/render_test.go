@@ -183,3 +183,55 @@ func TestRenderedConfigNamesItsOwnTmpDir(t *testing.T) {
 		t.Errorf("rendered config lacks %q:\n%s", want, rendered)
 	}
 }
+
+// The server-side settings are written as the directives of the same name,
+// and only when set. tcp-nodelay is the one exception: it is written unless
+// the admin turned it off.
+func TestRenderedConfigWritesTheServerSettingsThatAreSet(t *testing.T) {
+	cfg := mustConfig(t, validConfigJSON(t, func(inst map[string]any, _ map[string]any) {
+		inst["client_to_client"] = true
+		inst["tcp_nodelay"] = false
+		inst["reneg_sec"] = 7200
+		inst["sndbuf"] = 393216
+		inst["rcvbuf"] = 262144
+		inst["verb"] = 4
+		inst["tls_version_min"] = "1.2"
+		inst["tls_groups"] = []string{"secp384r1", "X25519"}
+	}))
+	rendered, err := RenderInstance(cfg.Instances[0], cfg.PKI, testSocketPath, testPasswordFile, testTmpDir, cfg.Instances[0].Dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"\nclient-to-client\n",
+		"\nreneg-sec 7200\n",
+		"\nsndbuf 393216\n",
+		"\nrcvbuf 262144\n",
+		"\nverb 4\n",
+		"\ntls-version-min 1.2\n",
+		"\ntls-groups secp384r1:X25519\n",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered config lacks %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "tcp-nodelay") {
+		t.Error("tcp-nodelay is written although the admin turned it off")
+	}
+}
+
+func TestRenderedConfigDefaultWritesOnlyTcpNodelayOfTheServerSettings(t *testing.T) {
+	rendered := renderDefault(t)
+	if !strings.Contains(rendered, "\ntcp-nodelay\n") {
+		t.Errorf("tcp-nodelay must be written by default:\n%s", rendered)
+	}
+	for _, not := range []string{"client-to-client", "reneg-sec ", "sndbuf ", "rcvbuf ", "tls-version-min", "tls-groups"} {
+		if strings.Contains(rendered, not) {
+			t.Errorf("rendered config writes %q although it was not set", not)
+		}
+	}
+	// verb is the file's log level, written once, and the default is 3.
+	if strings.Count(rendered, "\nverb ") != 1 || !strings.Contains(rendered, "\nverb 3\n") {
+		t.Errorf("verb must be written once as 3:\n%s", rendered)
+	}
+}

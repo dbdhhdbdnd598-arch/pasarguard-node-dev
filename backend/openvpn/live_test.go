@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -128,9 +129,18 @@ func livePKI(t *testing.T, bin string) PKI {
 }
 
 func liveConfigJSON(t *testing.T, port int, network string, pki PKI) string {
+	return liveConfigJSONWith(t, port, network, pki, "")
+}
+
+// liveConfigJSONWith is liveConfigJSON with extra instance fields appended
+// verbatim, for a test that needs a particular server setting switched on.
+func liveConfigJSONWith(t *testing.T, port int, network string, pki PKI, extraFields string) string {
 	t.Helper()
+	if extraFields != "" {
+		extraFields = "," + extraFields
+	}
 	q := func(s string) string { return fmt.Sprintf("%q", s) }
-	return `{"instances":[{"tag":"live","protocol":"udp","port":` + fmt.Sprint(port) + `,"network":` + q(network) + `}],` +
+	return `{"instances":[{"tag":"live","protocol":"udp","port":` + fmt.Sprint(port) + `,"network":` + q(network) + extraFields + `}],` +
 		`"pki":{"ca_cert":` + q(pki.CACert) + `,"server_cert":` + q(pki.ServerCert) + `,"server_key":` + q(pki.ServerKey) + `,"tls_crypt_key":` + q(pki.TLSCryptKey) + `}}`
 }
 
@@ -357,5 +367,139 @@ func TestLiveServerStartsWithReadOnlyTmp(t *testing.T) {
 	// panel: a timeout with no reason.
 	if took := time.Since(began); took > managementStartupTimeout/3 {
 		t.Errorf("start took %s with a read-only /tmp", took)
+	}
+}
+
+// TestLiveServerStartsWithEveryServerSettingOn proves the server-side
+// settings against the real binary, not only that it parses them: a server
+// with all of them switched on comes up, a real client connects through
+// the hardened TLS settings, and the directives are where the file says.
+func TestLiveServerStartsWithEveryServerSettingOn(t *testing.T) {
+	bin := requireLive(t)
+	port := freeUDPPort(t)
+	pki := livePKI(t, bin)
+
+	settings := `"client_to_client":true,"tcp_nodelay":true,"reneg_sec":7200,"sndbuf":393216,"rcvbuf":393216,` +
+		`"verb":4,"tls_version_min":"1.2","tls_groups":["secp384r1","X25519"]`
+	ovConfig, err := NewConfig(liveConfigJSONWith(t, port, "10.254.254.0/24", pki, settings))
+	if err != nil {
+		t.Fatalf("NewConfig: %v", err)
+	}
+	cfg := config.NewTestConfig(t.TempDir(), uuid.New())
+	cfg.OpenVPNExecutablePath = bin
+	user := &common.User{
+		Email:    "live@example.com",
+		Inbounds: []string{"live"},
+		Proxies:  &common.Proxy{OpenVpn: &common.OpenVpnUser{Username: "live", Password: "live-pass"}},
+	}
+	b, err := New(context.Background(), cfg, ovConfig, []*common.User{user})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer b.Shutdown()
+	if !b.Started() {
+		t.Fatal("backend did not start")
+	}
+
+	// The file the process runs on carries every setting as its directive.
+	raw, err := os.ReadFile(filepath.Join(cfg.GeneratedConfigPath, "openvpn", ovConfig.Instances[0].Dev, "server.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"\nclient-to-client\n", "\ntcp-nodelay\n", "\nreneg-sec 7200\n", "\nsndbuf 393216\n",
+		"\nrcvbuf 393216\n", "\nverb 4\n", "\ntls-version-min 1.2\n", "\ntls-groups secp384r1:X25519\n",
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("server.conf lacks %q", want)
+		}
+	}
+
+	// And a real client gets through the hardened TLS settings.
+	dir := t.TempDir()
+	userpass := filepath.Join(dir, "userpass.txt")
+	if err := os.WriteFile(userpass, []byte("live\nlive-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clientConf := filepath.Join(dir, "client.ovpn")
+	client := fmt.Sprintf(`client
+dev tun
+proto udp
+remote 127.0.0.1 %d
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+cipher AES-256-GCM
+auth SHA256
+auth-user-pass %s
+verb 3
+<ca>
+%s
+</ca>
+<tls-crypt>
+%s
+</tls-crypt>
+`, port, userpass, strings.TrimSpace(pki.CACert), strings.TrimSpace(pki.TLSCryptKey))
+	if err := os.WriteFile(clientConf, []byte(client), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "--config", clientConf)
+	out := &strings.Builder{}
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	clientDone := make(chan error, 1)
+	go func() { clientDone <- cmd.Wait() }()
+	defer func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		select {
+		case <-clientDone:
+		case <-time.After(5 * time.Second):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for b.sessionsOf("live@example.com") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the client did not connect through the hardened TLS settings; client output:\n%s", out.String())
+		}
+		select {
+		case err := <-clientDone:
+			t.Fatalf("the client exited early: %v\n%s", err, out.String())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	t.Log("a real client connected through every server setting switched on")
+}
+
+// liveConfigJSON must be valid JSON with and without extra fields: the live
+// tests skip off CI, so a broken helper would otherwise only show up there.
+func TestLiveConfigJSONIsAlwaysValidJSON(t *testing.T) {
+	pki := testPKI(t)
+	for name, raw := range map[string]string{
+		"plain": liveConfigJSON(t, 1194, "10.0.0.0/24", pki),
+		"extra": liveConfigJSONWith(t, 1194, "10.0.0.0/24", pki, `"verb":4,"tls_groups":["X25519"]`),
+	} {
+		var decoded struct {
+			Instances []map[string]any `json:"instances"`
+		}
+		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+			t.Fatalf("%s: %v\n%s", name, err, raw)
+		}
+		if len(decoded.Instances) != 1 || decoded.Instances[0]["port"] != float64(1194) {
+			t.Fatalf("%s: decoded as %v", name, decoded)
+		}
+		// And it is a config the node accepts, with the extra fields read.
+		cfg, err := NewConfig(raw)
+		if err != nil {
+			t.Fatalf("%s: NewConfig: %v", name, err)
+		}
+		if verb, groups := cfg.Instances[0].Verb, len(cfg.Instances[0].TLSGroups); name == "extra" && (verb != 4 || groups != 1) {
+			t.Fatalf("extra fields not read: verb=%d groups=%d", verb, groups)
+		}
 	}
 }
