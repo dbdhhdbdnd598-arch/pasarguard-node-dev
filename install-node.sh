@@ -7,6 +7,10 @@
 #
 # Works on a plain server and inside an unprivileged LXC/OpenVZ container: no Docker, no kernel modules.
 #
+# More than one node on a server: --name, as in the official installer.
+#   ... install-node.sh)" --name node-eu-2
+# Each name gets its own service, config, certificate, API key and ports; the binaries are shared.
+#
 #   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-node.sh)"
 #
 # The connection string can be shown again later with:  pg-node connection-string
@@ -16,17 +20,63 @@ set -euo pipefail
 REPO="${PG_NODE_REPO:-dbdhhdbdnd598-arch/pasarguard-node-dev}"
 # The release this installer downloads is built from the branch that serves it.
 VERSION="${PG_NODE_VERSION:-node-dev}"
-SERVICE_PORT="${PG_NODE_SERVICE_PORT:-62050}"
+NAME=""
 INSTALL_DIR=/usr/local/lib/pg-node
 ASSETS_DIR=/usr/local/share/pg-node
-DATA_DIR=/var/lib/pg-node
-ENV_FILE=/etc/pg-node.env
-CLI=/usr/local/bin/pg-node
+STATE_ROOT=/var/lib
+CONF_ROOT=/etc
+BIN_ROOT=/usr/local/bin
+UNIT_DIR=/etc/systemd/system
+SERVICE_PORT=""
+API_PORT=""
 TMP_DIR=
 HELPER="$INSTALL_DIR/connection-string.py"
 
 log() { printf '\033[1;34m[pg-node]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[pg-node] %s\033[0m\n' "$*" >&2; exit 1; }
+
+# --name <name>: this node's own name, as in the official installer. It becomes a directory name, a systemd
+# unit, a command and a config file name, so it is limited to a safe character set.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) [ $# -ge 2 ] || die "--name needs a value"; NAME="$2"; shift 2 ;;
+    --name=*) NAME="${1#--name=}"; shift ;;
+    -h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown argument: $1 (the only option is --name <name>)" ;;
+  esac
+done
+if [ -z "$NAME" ]; then
+  NAME=pg-node
+elif ! printf '%s' "$NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$'; then
+  die "invalid --name '$NAME'. Use 1-63 chars: letters, digits, '_' or '-', starting with a letter or digit."
+elif [ "$NAME" != pg-node ] && command -v "$NAME" >/dev/null 2>&1; then
+  die "'$NAME' is an existing Linux command. Please choose a different --name."
+fi
+DATA_DIR="$STATE_ROOT/$NAME"
+ENV_FILE="$CONF_ROOT/$NAME.env"
+CLI="$BIN_ROOT/$NAME"
+UNIT="$UNIT_DIR/$NAME.service"
+# Two nodes on one server cannot share the node port or the API port. A node being installed again keeps the
+# ports in its own env file; a new node takes the first free pair (62050/62051, then 62060/62061, ...) that no
+# other node on this server uses.
+pick_ports() {
+  local candidate f
+  if [ -f "$ENV_FILE" ]; then
+    SERVICE_PORT=$(node_setting SERVICE_PORT); API_PORT=$(node_setting API_PORT)
+    [ -n "$SERVICE_PORT" ] && [ -n "$API_PORT" ] && return
+  fi
+  candidate=62050
+  while :; do
+    for f in "$CONF_ROOT"/*.env; do
+      [ -f "$f" ] || continue
+      [ "$f" = "$ENV_FILE" ] && continue
+      if grep -Eq "^SERVICE_PORT=${candidate}$" "$f"; then candidate=$((candidate + 10)); continue 2; fi
+    done
+    break
+  done
+  SERVICE_PORT="${PG_NODE_SERVICE_PORT:-$candidate}"
+  API_PORT="${PG_NODE_API_PORT:-$((candidate + 1))}"
+}
 
 public_ipv4() {
   local ip url
@@ -109,25 +159,27 @@ PY
 write_cli() {
   cat > "$CLI" <<'EOF'
 #!/usr/bin/env bash
-# pg-node: print the connection string of this node, for the panel.
+# __NAME__: print the connection string of this node, for the panel.
 set -euo pipefail
-ENV_FILE=/etc/pg-node.env
+ENV_FILE=__ENV_FILE__
 setting() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$ENV_FILE" | tail -1 | tr -d '"\r' | sed 's/[[:space:]]*$//'; }
-[ -f "$ENV_FILE" ] || { echo "pg-node: this server has no node configuration" >&2; exit 1; }
+[ -f "$ENV_FILE" ] || { echo "__NAME__: this server has no configuration for this node" >&2; exit 1; }
 address=$(curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)
 [ -n "$address" ] || address=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
 pin=$(openssl x509 -in "$(setting SSL_CERT_FILE)" -outform DER | openssl dgst -sha256 | awk '{print tolower($NF)}')
 port=$(setting SERVICE_PORT); port=${port:-62050}
 protocol=$(setting SERVICE_PROTOCOL); protocol=${protocol:-grpc}
 api_port=$(setting API_PORT); api_port=${api_port:-62051}
-printf '%s\n' "$(setting API_KEY)" | python3 -I /usr/local/lib/pg-node/connection-string.py "$address" "$protocol" "$port" "$api_port" "$pin"
+printf '%s\n' "$(setting API_KEY)" | python3 -I __HELPER__ "$address" "$protocol" "$port" "$api_port" "$pin"
 EOF
+  sed -i -e "s#__ENV_FILE__#$ENV_FILE#" -e "s#__HELPER__#$HELPER#" -e "s#__NAME__#$NAME#g" "$CLI"
   chmod 755 "$CLI"
 }
 
 configure_service() {
   local address api_key
   install -d -m 700 "$DATA_DIR/certs" "$DATA_DIR/generated"
+  install -d -m 755 "$UNIT_DIR" "$BIN_ROOT"
   address=$(public_ipv4)
   if [ ! -f "$DATA_DIR/certs/ssl_cert.pem" ]; then
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
@@ -142,6 +194,7 @@ configure_service() {
   cat > "$ENV_FILE" <<EOF
 SERVICE_PORT=$SERVICE_PORT
 SERVICE_PROTOCOL=grpc
+API_PORT=$API_PORT
 API_KEY=$api_key
 SSL_CERT_FILE=$DATA_DIR/certs/ssl_cert.pem
 SSL_KEY_FILE=$DATA_DIR/certs/ssl_key.pem
@@ -151,9 +204,9 @@ TELEMT_EXECUTABLE_PATH=$INSTALL_DIR/telemt
 GENERATED_CONFIG_PATH=$DATA_DIR/generated
 EOF
   umask 022
-  cat > /etc/systemd/system/pg-node.service <<EOF
+  cat > "$UNIT" <<EOF
 [Unit]
-Description=PasarGuard node
+Description=PasarGuard node $NAME
 After=network-online.target
 Wants=network-online.target
 
@@ -182,19 +235,17 @@ DeviceAllow=/dev/net/tun rw
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable pg-node >/dev/null 2>&1
-  systemctl restart pg-node
-  for _ in $(seq 1 20); do systemctl is-active --quiet pg-node && break; sleep 1; done
-  systemctl is-active --quiet pg-node || die "the node service did not start; see journalctl -u pg-node"
+  systemctl enable "$NAME" >/dev/null 2>&1
+  systemctl restart "$NAME"
+  for _ in $(seq 1 20); do systemctl is-active --quiet "$NAME" && break; sleep 1; done
+  systemctl is-active --quiet "$NAME" || die "the node service did not start; see journalctl -u $NAME"
   printf '%s\n' "$("$CLI" connection-string)" > "$DATA_DIR/connection-string"
   chmod 600 "$DATA_DIR/connection-string"
 }
 
 main() {
   [ "$(id -u)" -eq 0 ] || die "run this as root (sudo)"
-  if systemctl is-active --quiet pg-node 2>/dev/null; then
-    die "a PasarGuard node is already running on this server; to reinstall: systemctl stop pg-node && systemctl disable pg-node"
-  fi
+  pick_ports
   log "installing packages"; install_packages
   install -d -m 755 "$INSTALL_DIR" "$ASSETS_DIR" /usr/local/bin
   download_binaries
@@ -214,9 +265,9 @@ main() {
   It carries this node's address, port, certificate fingerprint and API key.
   Keep it private: anyone holding it can attach this node to a panel.
 
-  To show it again:  pg-node connection-string
-  service   systemctl status pg-node
-  logs      journalctl -u pg-node -f
+  To show it again:  $NAME connection-string
+  service   systemctl status $NAME
+  logs      journalctl -u $NAME -f
 EOF
 }
 

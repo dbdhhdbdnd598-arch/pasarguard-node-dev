@@ -6,12 +6,30 @@
 #   - paths are redirected into a temporary root with plain sed substitutions
 #   - apt-get, systemctl and curl are shadowed by recording stubs on PATH
 #   - the node binaries are inert stubs, so nothing proxy-like is ever executed
+#   - SANDBOX_ROOT=<dir> reuses an existing root (and keeps it), which is how test-install-multi.sh installs
+#     several nodes into one server; INSTALLER_ARGS are passed to the installer
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 INSTALLER=${1:-$HERE/install-node.sh}
 PANEL=${2:-}
 WORK=$(mktemp -d)
-ROOT=$WORK/root
+if [ -n "${SANDBOX_ROOT:-}" ]; then
+  ROOT=$SANDBOX_ROOT
+  OWN_WORK=0
+else
+  ROOT=$WORK/root
+  OWN_WORK=1
+fi
+# The node under test: pg-node, or the name INSTALLER_ARGS gives (--name X or --name=X).
+NODE=pg-node
+prev=""
+for a in ${INSTALLER_ARGS:-}; do
+  case "$a" in --name=*) NODE="${a#--name=}" ;; esac
+  [ "$prev" = "--name" ] && NODE="$a"
+  prev="$a"
+done
+# EXPECT_REFUSED=1: the installer is expected to refuse these args and exit non-zero, touching nothing.
+EXPECT_REFUSED=${EXPECT_REFUSED:-0}
 FAILED=0
 ok() { echo "  OK   $*"; }
 fail() { echo "  FAIL $*"; FAILED=$((FAILED + 1)); }
@@ -63,14 +81,13 @@ chmod +x "$BIN"/*
 sed \
   -e "s#^INSTALL_DIR=.*#INSTALL_DIR=$ROOT/usr/local/lib/pg-node#" \
   -e "s#^ASSETS_DIR=.*#ASSETS_DIR=$ROOT/usr/local/share/pg-node#" \
-  -e "s#^DATA_DIR=.*#DATA_DIR=$ROOT/var/lib/pg-node#" \
-  -e "s#^ENV_FILE=.*#ENV_FILE=$ROOT/etc/pg-node.env#" \
-  -e "s#^CLI=.*#CLI=$ROOT/usr/local/bin/pg-node#" \
+  -e "s#^STATE_ROOT=.*#STATE_ROOT=$ROOT/var/lib#" \
+  -e "s#^CONF_ROOT=.*#CONF_ROOT=$ROOT/etc#" \
+  -e "s#^BIN_ROOT=.*#BIN_ROOT=$ROOT/usr/local/bin#" \
+  -e "s#^UNIT_DIR=.*#UNIT_DIR=$ROOT/etc/systemd/system#" \
   -e "s#^HELPER=.*#HELPER=$ROOT/usr/local/lib/pg-node/connection-string.py#" \
-  -e "s#/etc/systemd/system/pg-node.service#$ROOT/etc/systemd/system/pg-node.service#" \
   -e "s#/usr/local/bin/xray#$ROOT/usr/local/bin/xray#g" \
   -e "s#/usr/local/bin/telemt#$ROOT/usr/local/bin/telemt#g" \
-  -e "s#python3 -I /usr/local/lib/pg-node/connection-string.py#python3 -I $ROOT/usr/local/lib/pg-node/connection-string.py#" \
   -e "s#\"\$ASSETS_DIR\" /usr/local/bin#\"\$ASSETS_DIR\" $ROOT/usr/local/bin#" \
   -e "s#^  \[ \"\$(id -u)\" -eq 0 \] || die \"run this as root (sudo)\"#  :#" \
   "$INSTALLER" > "$WORK/installer.sh"
@@ -87,23 +104,34 @@ leaks=$(grep -vE '^\s*#' "$WORK/installer.sh" | grep -oE '(^|[^A-Za-z0-9_$/{])/[
 if [ -n "$leaks" ]; then
   echo "REFUSING TO RUN: paths outside the sandbox survived in the copy:" >&2
   echo "$leaks" | sed 's/^/    /' >&2
-  rm -rf "$WORK"
+  [ "$OWN_WORK" -eq 1 ] && rm -rf "$WORK"
   exit 2
 fi
 
 echo "=== installer output (sandboxed) ==="
-PATH="$BIN:$PATH" STUB_LOG="$WORK/log" bash "$WORK/installer.sh" 2>&1 | sed 's/^/  | /'
+PATH="$BIN:$PATH" STUB_LOG="$WORK/log" bash "$WORK/installer.sh" ${INSTALLER_ARGS:-} 2>&1 | sed 's/^/  | /'
 RC=${PIPESTATUS[0]}
 echo "installer exit code: $RC"
+if [ "$EXPECT_REFUSED" -eq 1 ]; then
+  [ "$RC" -ne 0 ] && ok "the installer refused (${INSTALLER_ARGS:-}): exit $RC" || fail "the installer accepted '${INSTALLER_ARGS:-}'"
+  if grep -vE '^\s*#' "$WORK/installer.sh" >/dev/null; then
+    writes=$(grep -c -E "^(apt-get|systemctl|curl) " "$WORK/log" 2>/dev/null || true)
+    [ "${writes:-0}" -eq 0 ] && ok "nothing was installed, restarted or downloaded" || fail "a refused run touched the server ($writes commands)"
+  fi
+  echo
+  if [ "$FAILED" -eq 0 ]; then echo "ALL ASSERTIONS PASSED"; else echo "$FAILED ASSERTION(S) FAILED"; fi
+  exit "$FAILED"
+fi
 [ "$RC" -eq 0 ] || fail "installer exited with $RC"
 echo "=== assertions ==="
 
-ENVF=$ROOT/etc/pg-node.env
-CS=$ROOT/var/lib/pg-node/connection-string
-CERT=$ROOT/var/lib/pg-node/certs/ssl_cert.pem
+ENVF=$ROOT/etc/$NODE.env
+CS=$ROOT/var/lib/$NODE/connection-string
+CERT=$ROOT/var/lib/$NODE/certs/ssl_cert.pem
+HELPER_INSTALLED=$ROOT/usr/local/lib/pg-node/connection-string.py
 
 [ -f "$ENVF" ] || fail "env file not written"
-[ -f "$ROOT/usr/local/lib/pg-node/connection-string.py" ] && ok "helper installed" || fail "helper not installed"
+[ -f "$HELPER_INSTALLED" ] && ok "helper installed" || fail "helper not installed"
 for f in usr/local/lib/pg-node/main usr/local/lib/pg-node/xray usr/local/lib/pg-node/telemt usr/local/share/pg-node/geoip.dat usr/local/share/pg-node/geosite.dat; do
   [ -f "$ROOT/$f" ] || fail "missing: $f"
 done
@@ -119,7 +147,7 @@ done
   [ "$(grep -c '^API_KEY=' "$ENVF")" = 1 ] || fail "API_KEY appears more than once in the env file"
 }
 
-UNIT=$ROOT/etc/systemd/system/pg-node.service
+UNIT=$ROOT/etc/systemd/system/$NODE.service
 [ -f "$UNIT" ] && ok "service unit written" || fail "service unit not written"
 
 # The node runs as root under NoNewPrivileges, so it only has what the unit grants explicitly.
@@ -150,14 +178,14 @@ for p in $rwpaths; do
 done
 # OpenVPN's management socket and runtime files live under the generated-config path, so it must be
 # inside a directory the unit makes writable.
-grep -q "^GENERATED_CONFIG_PATH=$ROOT/var/lib/pg-node/generated$" "$ENVF" && ok "generated-config path points into the writable data directory" || fail "GENERATED_CONFIG_PATH is not under the data directory"
+grep -q "^GENERATED_CONFIG_PATH=$ROOT/var/lib/$NODE/generated$" "$ENVF" && ok "generated-config path points into the writable data directory" || fail "GENERATED_CONFIG_PATH is not under the data directory"
 
 grep -q "daemon-reload" "$WORK/log" && ok "systemd reloaded" || fail "systemd not reloaded"
-grep -q "enable pg-node" "$WORK/log" && ok "service enabled" || fail "service not enabled"
-grep -q "restart pg-node" "$WORK/log" && ok "service restarted (stub)" || fail "service not restarted"
+grep -q "enable $NODE" "$WORK/log" && ok "service enabled ($NODE)" || fail "service not enabled"
+grep -q "restart $NODE" "$WORK/log" && ok "service restarted (stub)" || fail "service not restarted"
 
 [ -f "$CERT" ] && openssl x509 -in "$CERT" -noout -subject >/dev/null 2>&1 && ok "certificate generated and valid: $(openssl x509 -in "$CERT" -noout -subject)" || fail "certificate missing or invalid"
-[ "$(stat -c %a "$ROOT/var/lib/pg-node/certs/ssl_key.pem" 2>/dev/null)" = 600 ] && ok "private key is 600" || fail "private key is not 600"
+[ "$(stat -c %a "$ROOT/var/lib/$NODE/certs/ssl_key.pem" 2>/dev/null)" = 600 ] && ok "private key is 600" || fail "private key is not 600"
 openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null | grep -q "IP Address:203.0.113.10" && ok "certificate carries the public address" || fail "certificate does not carry the public address"
 
 if [ -f "$CS" ]; then
@@ -169,8 +197,8 @@ fi
 
 # the CLI must reproduce the same string later, from the env file alone
 if [ -f "$CS" ]; then
-  again=$(PATH="$BIN:$PATH" bash "$ROOT/usr/local/bin/pg-node" connection-string 2>&1)
-  [ "$again" = "$(cat "$CS")" ] && ok "pg-node connection-string reproduces the same string" || fail "pg-node connection-string gave: $again"
+  again=$(PATH="$BIN:$PATH" bash "$ROOT/usr/local/bin/$NODE" connection-string 2>&1)
+  [ "$again" = "$(cat "$CS")" ] && ok "$NODE connection-string reproduces the same string" || fail "$NODE connection-string gave: $again"
 fi
 
 # the string must decode with the REAL panel decoder and match what was generated
@@ -255,14 +283,14 @@ if [ "$RC" -eq 0 ]; then
   old_cert_sha=$(sha256sum "$CERT" | awk '{print $1}')
   printf 'OLD UNIT WITHOUT CAPABILITIES\n' > "$UNIT"
   rm -f "$WORK/service-up"
-  PATH="$BIN:$PATH" STUB_LOG="$WORK/log" bash "$WORK/installer.sh" >/dev/null 2>&1
+  PATH="$BIN:$PATH" STUB_LOG="$WORK/log" bash "$WORK/installer.sh" ${INSTALLER_ARGS:-} >/dev/null 2>&1
   rerun_rc=$?
   [ "$rerun_rc" -eq 0 ] && ok "re-running the installer on an existing node succeeds" || fail "re-running the installer exited with $rerun_rc"
   [ "$(sed -n 's/^API_KEY=//p' "$ENVF")" = "$old_key" ] && ok "re-run keeps the existing API key" || fail "re-run changed the API key"
   [ "$(sha256sum "$CERT" | awk '{print $1}')" = "$old_cert_sha" ] && ok "re-run keeps the existing certificate" || fail "re-run replaced the certificate"
   grep -q '^AmbientCapabilities=.*CAP_NET_ADMIN' "$UNIT" && ok "re-run replaces the old systemd unit with the new one" || fail "re-run did not upgrade the systemd unit"
 fi
-rm -rf "$WORK"
+[ "$OWN_WORK" -eq 1 ] && rm -rf "$WORK"
 echo
 if [ "$FAILED" -eq 0 ]; then echo "ALL ASSERTIONS PASSED"; else echo "$FAILED ASSERTION(S) FAILED"; fi
 exit "$FAILED"
