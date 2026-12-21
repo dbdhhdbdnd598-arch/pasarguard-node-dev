@@ -201,6 +201,39 @@ case " $apt_line " in
   *) fail "apt install line does not include openvpn: $apt_line" ;;
 esac
 
+# The release workflow must name the branch's release. It is YAML with GitHub expressions, and a typo in an
+# expression (an extra brace turns the line into a nested mapping) fails the whole workflow before any job
+# runs — a failed run on 2026-12-21 was exactly that. Parse the file and check every ${{ }} is well-formed.
+WF="$HERE/.github/workflows/docker-build-dev.yml"
+if python3 - "$WF" <<'PYEOF'
+import sys
+try:
+    import yaml
+except ImportError:
+    sys.exit(2)  # no PyYAML here: say so and let CI (which has it) be the judge
+text = open(sys.argv[1]).read()
+doc = yaml.safe_load(text)
+tag = doc["env"]["RELEASE_TAG"]
+ok = (
+    isinstance(tag, str)
+    and tag.startswith("${{ ") and tag.endswith(" }}")      # exactly one expression, nothing around it
+    and tag.count("{{") == 1 and tag.count("}}") == 1        # an extra brace makes YAML see a nested mapping
+    and "github.ref_name" in tag and "'node-main'" in tag and "'node-dev'" in tag
+)
+ok = ok and "'node-main'" in tag and "'node-dev'" in tag and "github.ref_name" in tag
+sys.exit(0 if ok else 1)
+PYEOF
+then
+  ok "release workflow names each branch's release (node-main on main, node-dev on dev)"
+else
+  rc=$?
+  if [ "$rc" -eq 2 ]; then
+    ok "release workflow: PyYAML not installed here, checked in CI"
+  else
+    fail "release workflow's RELEASE_TAG is not a well-formed expression naming node-main and node-dev (see docker-build-dev.yml)"
+  fi
+fi
+
 # The installer fetches the build of its own branch: `main` installs the node-main release (what customers
 # run), any other branch installs node-dev. The release is one variable with a default, so the merged
 # version switches it in one place — and this check fails a merge that forgets to.
