@@ -132,7 +132,7 @@ fi
 
 run() { PATH="$WORK/bin:$PATH" bash "$@"; }
 compose() { cat "$ROOT/opt/pasarguard/docker-compose.yml"; }
-ours='image: ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev'
+ours='image: ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:main'
 
 echo "=== 1. install-panel.sh install ==="
 run "$WORK/installer.sh" install 2>&1 | sed 's/^/  | /'
@@ -141,7 +141,7 @@ run "$WORK/installer.sh" install 2>&1 | sed 's/^/  | /'
 grep -q "image: mysql:lts" <(compose) && grep -q "image: phpmyadmin:latest" <(compose) && ok "compose: other services untouched" || fail "compose: a non-panel service was modified"
 grep -q "depends_on: \[mysql\]" <(compose) && ok "compose: the rest of the panel service definition is intact" || fail "compose: the service definition was damaged"
 grep -q -- "-p pasarguard up -d --remove-orphans" "$WORK/docker.log" && ok "panel started on our image (compose up -d)" || fail "docker compose up was not called"
-grep -q "pull -q ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev" "$WORK/docker.log" && ok "panel image pulled from the public GHCR package" || fail "panel image was not pulled"
+grep -q "pull -q ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:main" "$WORK/docker.log" && ok "panel image pulled from the public GHCR package" || fail "panel image was not pulled"
 grep -q "login" "$WORK/docker.log" && fail "a registry sign-in happened (it must not be needed)" || ok "no registry sign-in anywhere"
 grep -q "keep_our_image" "$ROOT/usr/local/bin/pasarguard" && ok "the command at /usr/local/bin/pasarguard is ours, not the stock one" || fail "the stock command overwrote ours"
 [ ! -s "$WORK/stock.log" ] && ok "the stock command never ran" || fail "stock command ran: $(cat "$WORK/stock.log")"

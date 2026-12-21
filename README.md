@@ -26,8 +26,9 @@ A database can be chosen directly, for example `... install-panel.sh)" install -
 ## What the panel installer does
 
 It runs the official PasarGuard installer unchanged (pinned to one commit, checked by its SHA-256), then starts the
-panel on `ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev`: the `dev` branch with per-admin **My Hosts**,
-**Subscription pages** and the Telegram proxy.
+panel on `ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:main`: the panel's `main` branch, with per-admin
+**My Hosts**, **Subscription pages** and the Telegram proxy. (`PANEL_IMAGE=…:dev bash install-panel.sh`
+installs the development branch instead.)
 
 The panel switches to this image by itself about a minute after it comes up, while the installer is still showing
 the logs. Press Ctrl-C when you are done reading them. The `pasarguard` command keeps working as before (`status`,
@@ -37,11 +38,13 @@ Do not use the stock installer for this panel: it installs the image without My 
 
 ## Docker images
 
-Both are public and multi-arch (amd64, arm64), rebuilt on every push. The OpenVPN build has its own tag:
+Both are public and multi-arch (amd64, arm64), rebuilt on every push to the branch named by the tag (`main`,
+`dev`) or, for OpenVPN, to the node's own branch. The OpenVPN build has its own tag:
 
 ```
 docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-node-dev:openvpn
-docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev
+docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:main
+docker pull ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev   # development branch
 ```
 
 An OpenVPN node needs `NET_ADMIN` and the host's `/dev/net/tun` to create its tunnel interfaces, so it does not

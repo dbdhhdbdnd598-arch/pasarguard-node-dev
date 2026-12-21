@@ -12,17 +12,19 @@
 #
 #   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-panel.sh)"
 #
-# The panel image is public on GHCR and rebuilt on every push to the panel repository, so this installer always
-# gets the newest build and needs no sign-in.
+# The panel image is public on GHCR and rebuilt on every push to the panel repository's main branch, so this
+# installer always gets the newest released build and needs no sign-in. Set PANEL_IMAGE=…:dev to try the
+# development branch.
 #
 # Environment variables:
-#   PANEL_IMAGE        panel image (default: ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev)
+#   PANEL_IMAGE        panel image (default: ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:main, the
+#                      panel's main branch; :dev tracks the development branch)
 #   PG_SCRIPT_COMMIT   PasarGuard/scripts commit to install (pinned below; change only together with its SHA-256)
 #   WRAPPER_URL        where pasarguard-command.sh is downloaded from (default: next to this script on main)
 
 set -euo pipefail
 
-PANEL_IMAGE="${PANEL_IMAGE:-ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:dev}"
+PANEL_IMAGE="${PANEL_IMAGE:-ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:main}"
 APP_DIR_DEFAULT="${APP_DIR_DEFAULT:-/opt/pasarguard}"
 PG_SCRIPT_COMMIT="${PG_SCRIPT_COMMIT:-95845c7638dd02f59cbc88443424cf56f428c071}"
 PG_SCRIPT_SHA256="${PG_SCRIPT_SHA256:-8125699258ba272b1fce5915c0f18f593fe1734a9961f2fad3579af3a8969743}"
