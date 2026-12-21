@@ -8,7 +8,9 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE: ghcr.io/${{ github.repository_owner }}/pasarguard-node-dev
-  RELEASE_TAG: node-dev
+  # Each branch publishes its own rolling release, so the installer served from a branch downloads the
+  # binary built from that branch: main -> node-main (what customers run), dev -> node-dev.
+  RELEASE_TAG: ${{{ github.ref_name == 'main' && 'node-main' || 'node-dev' }}}
 
 jobs:
   build-and-push:
@@ -114,7 +116,7 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Publish them on the rolling "node-dev" release
+      - name: Publish them on this branch's rolling release (node-main on main, node-dev on dev)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIGEST: ${{ needs.build-and-push.outputs.digest }}

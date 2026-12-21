@@ -9,7 +9,7 @@ Everything here is public: the code, the Docker images and the downloads. No acc
 **Node**: works on any fresh Ubuntu/Debian server, with or without Docker.
 
 ```
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/openvpn/install-node.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-node.sh)"
 ```
 
 It prints one line starting with `pasarguard://`. In the panel open **Nodes › Create Node**, paste it, choose a
@@ -68,7 +68,7 @@ existing node the new unit:
 
 ```
 sudo systemctl stop pg-node
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/openvpn/install-node.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/dbdhhdbdnd598-arch/pasarguard-node-dev/main/install-node.sh)"
 ```
 
 The installer starts the service itself when it is done and keeps the node's API key and certificate, so the

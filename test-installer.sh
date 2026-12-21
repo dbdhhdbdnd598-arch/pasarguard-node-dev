@@ -201,11 +201,19 @@ case " $apt_line " in
   *) fail "apt install line does not include openvpn: $apt_line" ;;
 esac
 
-# The installer fetches the build of its own branch, never the release `main` serves. The release is one
-# variable with a default, so the merged version switches it in one place.
+# The installer fetches the build of its own branch: `main` installs the node-main release (what customers
+# run), any other branch installs node-dev. The release is one variable with a default, so the merged
+# version switches it in one place — and this check fails a merge that forgets to.
+# Which branch is under test: CI checks out a detached HEAD, so it names the branch in GITHUB_REF_NAME;
+# locally the branch of this file's checkout is read.
+branch="${EXPECT_BRANCH:-${GITHUB_REF_NAME:-$(git -C "$HERE" rev-parse --abbrev-ref HEAD 2>/dev/null || true)}}"
+case "$branch" in
+  main|refs/heads/main) expected_release=node-main ;;
+  *) expected_release=node-dev ;;
+esac
 installer_release=$(sed -n 's/^VERSION="\${PG_NODE_VERSION:-\(.*\)}"$/\1/p' "$WORK/installer.sh")
-[ "$installer_release" = node-dev ] && ok "installer downloads from the node-dev release" || fail "installer release default is '$installer_release', expected node-dev"
-grep -q "/releases/download/node-dev/pasarguard-node-linux-" "$WORK/log" && ok "the download URL names the node-dev release" || fail "the download URL does not name the node-dev release"
+[ "$installer_release" = "$expected_release" ] && ok "installer downloads from the $expected_release release (the one branch '$branch' publishes)" || fail "installer release default is '$installer_release', expected '$expected_release' on branch '$branch'"
+grep -q "/releases/download/$expected_release/pasarguard-node-linux-" "$WORK/log" && ok "the download URL names the $expected_release release" || fail "the download URL does not name the $expected_release release"
 
 # Re-running the installer on an existing node (after stopping the service) must keep the API key and certificate
 # while replacing the systemd unit, so a node installed by an earlier version upgrades cleanly.

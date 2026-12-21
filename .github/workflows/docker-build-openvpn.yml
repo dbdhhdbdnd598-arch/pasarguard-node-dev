@@ -53,7 +53,7 @@ jobs:
 
   # The node also installs without Docker (small VPS, LXC containers): publish the binaries from the image
   # as plain archives, so the installer can fetch one file and verify it. The archives and the release carry the
-  # openvpn tag only; the "node-dev" release the `main` installer downloads from is never named here.
+  # openvpn tag only; the node-dev / node-main releases the branch installers download from are never named here.
   node-archive:
     needs: build-and-push
     runs-on: ubuntu-latest
@@ -136,7 +136,7 @@ jobs:
               --prerelease --latest=false
           fi
           # Replace only this workflow's own four files on this release. The release is the one RELEASE_TAG names,
-          # which is never "node-dev": that release belongs to the dev/main build and the client's installer reads it.
+          # which is never node-dev or node-main: those belong to the dev/main builds and the installers read them.
           for asset in pasarguard-node-linux-amd64.tar.gz pasarguard-node-linux-amd64.tar.gz.sha256 \
                        pasarguard-node-linux-arm64.tar.gz pasarguard-node-linux-arm64.tar.gz.sha256; do
             gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true
