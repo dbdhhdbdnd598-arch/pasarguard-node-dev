@@ -19,7 +19,7 @@ set -euo pipefail
 
 REPO="${PG_NODE_REPO:-dbdhhdbdnd598-arch/pasarguard-node-dev}"
 # The release this installer downloads is built from the branch that serves it.
-VERSION="${PG_NODE_VERSION:-node-dev}"
+VERSION="${PG_NODE_VERSION:-node-main}"
 NAME=""
 INSTALL_DIR=/usr/local/lib/pg-node
 ASSETS_DIR=/usr/local/share/pg-node
