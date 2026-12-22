@@ -59,12 +59,14 @@ func (s *statsSampler) sampleRetired() {
 // it sent, the orientation of the shared tracker (downlink is the user's
 // download).
 func (s *statsSampler) sample(c *managementClient) {
+	// One entry per instance and user: the instances' counters are
+	// independent, and a zero from one is not a reset of the other.
 	totals := c.AllUserStats()
 	samples := make([]stats.Sample, 0, len(totals))
 	var rx, tx int64
 	for email, t := range totals {
 		samples = append(samples, stats.Sample{
-			PublicKey:  email,
+			PublicKey:  statsKey(c.tag, email),
 			Email:      email,
 			Rx:         int64(t.Downlink),
 			Tx:         int64(t.Uplink),
@@ -98,11 +100,28 @@ func (s *statsSampler) usersStats(ctx context.Context, reset bool) *common.StatR
 // userStats reports one user's traffic since its last report, including a
 // user the node no longer holds.
 func (s *statsSampler) userStats(ctx context.Context, email string, reset bool) *common.StatResponse {
-	resp := s.tracker.GetStats(ctx, []string{email}, reset)
+	resp := s.tracker.GetStats(ctx, s.keysForEmail(email), reset)
 	for _, stat := range resp.GetStats() {
 		stat.Link = statsLink
 	}
 	return resp
+}
+
+// statsKey is the tracker key of one user's counters on one instance.
+func statsKey(tag, email string) string { return tag + "|" + email }
+
+// keysForEmail lists the keys a user's traffic is kept under, over every
+// instance the sampler has seen and the tags the backend configures.
+func (s *statsSampler) keysForEmail(email string) []string {
+	seen := make(map[string]struct{}, len(s.nodes))
+	for c := range s.nodes {
+		seen[c.tag] = struct{}{}
+	}
+	keys := make([]string, 0, len(seen))
+	for tag := range seen {
+		keys = append(keys, statsKey(tag, email))
+	}
+	return keys
 }
 
 // nodesStats reports each instance's traffic since its last report, one row
