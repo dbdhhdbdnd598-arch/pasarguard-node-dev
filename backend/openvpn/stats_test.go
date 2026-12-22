@@ -18,6 +18,62 @@ func wiredStats(t *testing.T, f *fakeManagement) (*statsSampler, *managementClie
 	return newStatsSampler(), c
 }
 
+// The panel polls a node with two jobs that both reset what they read: the
+// users' traffic every 10 s and the node's total every 30 s. The node total
+// must come from its own counters, so neither read takes the other's bytes.
+func TestNodeTotalAndUserTrafficDoNotDrainEachOther(t *testing.T) {
+	f := newFakeManagement(t, "s3cret")
+	sampler, c := wiredStats(t, f)
+
+	onlineSession(t, f, c, "1", "alice", "pw-a", 100, 200)
+	onlineSession(t, f, c, "2", "bob", "pw-b", 300, 400)
+	// The node total is one row per direction, named after the instance. Like
+	// every interface counter, the first read only sets its baseline.
+	sampler.sample(c)
+	assertTraffic(t, sampler.nodesStats(true), map[string]traffic{})
+
+	// alice and bob move 50/60 and 70/80 more.
+	f.push(">BYTECOUNT_CLI:1,150,260")
+	f.push(">BYTECOUNT_CLI:2,370,480")
+	f.waitFor(t, func() bool {
+		return c.UserStats(emailOf("alice")).Downlink == 150 && c.UserStats(emailOf("bob")).Downlink == 370
+	}, "byte counts")
+	sampler.sample(c)
+	node := sampler.nodesStats(true)
+	got := statTraffic(t, node)
+	if len(got) != 1 {
+		t.Fatalf("node total = %d rows (%v), want one", len(got), got)
+	}
+	for _, s := range node.GetStats() {
+		if s.GetName() != c.tag || s.GetLink() != c.tag {
+			t.Errorf("node total row is %+v, want name and link %q", s, c.tag)
+		}
+	}
+	if got[c.tag] != (traffic{Uplink: 140, Downlink: 120}) {
+		t.Errorf("node total = %v, want {140 120}", got[c.tag])
+	}
+
+	// The users' read still sees every byte: the node read took none of them.
+	assertTraffic(t, sampler.usersStats(context.Background(), true), map[string]traffic{
+		emailOf("alice"): {Uplink: 260, Downlink: 150},
+		emailOf("bob"):   {Uplink: 480, Downlink: 370},
+	})
+
+	// And a users' read takes nothing from the next node read either.
+	f.push(">BYTECOUNT_CLI:1,160,270")
+	f.waitFor(t, func() bool { return c.UserStats(emailOf("alice")).Downlink == 160 }, "alice's byte count")
+	sampler.sample(c)
+	assertTraffic(t, sampler.usersStats(context.Background(), true), map[string]traffic{
+		emailOf("alice"): {Uplink: 10, Downlink: 10},
+	})
+	sampler.sample(c)
+	got = statTraffic(t, sampler.nodesStats(true))
+	if got[c.tag] != (traffic{Uplink: 10, Downlink: 10}) {
+		t.Errorf("second node total = %v, want {10 10}", got[c.tag])
+	}
+	assertTraffic(t, sampler.nodesStats(true), map[string]traffic{})
+}
+
 func statTraffic(t *testing.T, resp *common.StatResponse) map[string]traffic {
 	t.Helper()
 	got := make(map[string]traffic)
@@ -202,4 +258,165 @@ func TestUsageSeparatesUsers(t *testing.T) {
 	})
 	// One user's stat does not report the other's.
 	assertTraffic(t, sampler.userStats(context.Background(), emailOf("bob"), true), map[string]traffic{})
+}
+
+// reconnectMgmt drops the management connection and waits for the client to
+// be back on a new one, as OpenVPN's socket blip does.
+func reconnectMgmt(t *testing.T, f *fakeManagement, c *managementClient) {
+	t.Helper()
+	dials := c.dialAttempts()
+	f.dropAll()
+	f.waitFor(t, func() bool { return c.dialAttempts() > dials && c.Connected() }, "management reconnect")
+}
+
+// A session that outlives a management reconnect is billed once: what it
+// counted before the reconnect, then only its growth after it.
+func TestAManagementReconnectBillsAnOpenSessionOnce(t *testing.T) {
+	f := newFakeManagement(t, "s3cret")
+	sampler, c := wiredStats(t, f)
+	read := func() *common.StatResponse {
+		sampler.sample(c)
+		return sampler.usersStats(context.Background(), true)
+	}
+
+	onlineSession(t, f, c, "7", "alice", "pw-a", 100, 10)
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 10, Downlink: 100},
+	})
+
+	reconnectMgmt(t, f, c)
+	// OpenVPN's counters for the session did not reset: the next byte count
+	// is cumulative, 3 more in each direction.
+	f.push(">BYTECOUNT_CLI:7,103,13")
+	f.waitFor(t, func() bool { return c.UserStats(emailOf("alice")).Downlink == 103 }, "byte count after the reconnect")
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 3, Downlink: 3},
+	})
+
+	// The session renegotiates on the new connection and keeps counting.
+	f.push(clientNotification("REAUTH", "7", "1", map[string]string{"username": "alice", "password": "pw-a"})...)
+	f.waitFor(t, func() bool { return hasCommand(f.commandLog(), "client-auth 7 1") }, "reauth")
+	f.push(">BYTECOUNT_CLI:7,106,16")
+	f.waitFor(t, func() bool { return c.UserStats(emailOf("alice")).Downlink == 106 }, "byte count after the reauth")
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 3, Downlink: 3},
+	})
+
+	// And it ends with the authoritative final counters.
+	f.push(disconnectEvent("7", 18, 108)...)
+	f.waitFor(t, func() bool {
+		s := c.AllUserStats()[emailOf("alice")]
+		return s.Downlink == 108 && s.Uplink == 18
+	}, "disconnect with the final counters")
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 2, Downlink: 2},
+	})
+	assertTraffic(t, read(), map[string]traffic{})
+}
+
+// A session that ends after a management reconnect, without ever
+// renegotiating, is still billed for its final counters.
+func TestASessionThatEndsAfterAManagementReconnectIsBilled(t *testing.T) {
+	f := newFakeManagement(t, "s3cret")
+	sampler, c := wiredStats(t, f)
+	read := func() *common.StatResponse {
+		sampler.sample(c)
+		return sampler.usersStats(context.Background(), true)
+	}
+
+	onlineSession(t, f, c, "7", "alice", "pw-a", 50, 5)
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 5, Downlink: 50},
+	})
+
+	reconnectMgmt(t, f, c)
+	// No byte count after the reconnect: the disconnect carries the final counters.
+	f.push(disconnectEvent("7", 8, 60)...)
+	f.waitFor(t, func() bool {
+		s := c.AllUserStats()[emailOf("alice")]
+		return s.Downlink == 60 && s.Uplink == 8
+	}, "disconnect with the final counters")
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 3, Downlink: 10},
+	})
+	assertTraffic(t, read(), map[string]traffic{})
+}
+
+// A connection that reuses a parked client id is a new session: its counters
+// start over, and nothing of the old session is billed again.
+func TestAConnectThatReusesAParkedClientIdIsANewSession(t *testing.T) {
+	f := newFakeManagement(t, "s3cret")
+	sampler, c := wiredStats(t, f)
+	read := func() *common.StatResponse {
+		sampler.sample(c)
+		return sampler.usersStats(context.Background(), true)
+	}
+
+	onlineSession(t, f, c, "7", "alice", "pw-a", 9000, 90000)
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 90000, Downlink: 9000},
+	})
+
+	reconnectMgmt(t, f, c)
+	// OpenVPN hands the id to a new connection of the same user.
+	onlineSession(t, f, c, "7", "alice", "pw-a", 300, 2000)
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 2000, Downlink: 300},
+	})
+}
+
+// An instance restart closes the management client with sessions still open
+// inside OpenVPN. Their counters must be billed: the next read sees what the
+// closed client last knew, then only the growth the new client reports.
+func TestAnInstanceRestartBillsTheFinalCountersOfItsOpenSessions(t *testing.T) {
+	f := newFakeManagement(t, "s3cret")
+	sampler, c := wiredStats(t, f)
+	read := func() *common.StatResponse {
+		sampler.sampleRetired()
+		sampler.sample(c)
+		return sampler.usersStats(context.Background(), true)
+	}
+
+	onlineSession(t, f, c, "1", "alice", "pw-a", 100, 200)
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 200, Downlink: 100},
+	})
+	f.push(">BYTECOUNT_CLI:1,150,260")
+	f.waitFor(t, func() bool { return c.UserStats(emailOf("alice")).Downlink == 150 }, "byte count")
+
+	// The restart: the client is retired and closed (sampled once after it
+	// closes) and a fresh one takes over, as instance.stop and startInstance do.
+	sampler.retire(c)
+	old := c
+	c.Close()
+	replacement, _ := newTestClient(t, f)
+	t.Cleanup(replacement.Close)
+	connectOrFail(t, replacement)
+	c = replacement
+	_ = old
+
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 60, Downlink: 50},
+	})
+	// Sampled once: nothing comes out of the closed client again.
+	assertTraffic(t, read(), map[string]traffic{})
+}
+
+// Two reconnects in a row, with no byte count between them, bill the
+// session's counters once.
+func TestTwoManagementReconnectsWithoutAByteCountBillTheSessionOnce(t *testing.T) {
+	f := newFakeManagement(t, "s3cret")
+	sampler, c := wiredStats(t, f)
+	read := func() *common.StatResponse {
+		sampler.sample(c)
+		return sampler.usersStats(context.Background(), true)
+	}
+
+	onlineSession(t, f, c, "7", "alice", "pw-a", 50, 5)
+	reconnectMgmt(t, f, c)
+	reconnectMgmt(t, f, c)
+	assertTraffic(t, read(), map[string]traffic{
+		emailOf("alice"): {Uplink: 5, Downlink: 50},
+	})
+	assertTraffic(t, read(), map[string]traffic{})
 }

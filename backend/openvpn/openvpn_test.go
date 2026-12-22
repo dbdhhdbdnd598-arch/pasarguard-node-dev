@@ -67,6 +67,7 @@ func newAssembled(t *testing.T) *assembled {
 	inst.process = &osProcess{waitDone: finished}
 	m := newManagementClient(inst.cfg.Tag, inst.socketPath, inst.password, b.auth.authenticate, managementBackoff{time.Millisecond, 5 * time.Millisecond})
 	m.SetSessionCounter(b.sessionsOf)
+	m.SetAuthorizer(b.auth.Contains)
 	if err := m.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +133,34 @@ func TestUpdateUsersRemovingAUserKillsItsSession(t *testing.T) {
 	}
 }
 
+// A full sync carries a user with no inbounds when the panel has limited,
+// expired or disabled it: the user must be gone afterwards, exactly as it is
+// after a delta update.
+func TestSyncUsersDropsAUserWithNoInbounds(t *testing.T) {
+	a := newAssembled(t)
+	ctx := context.Background()
+	_ = a.b.UpdateUsers(ctx, []*common.User{vpnUser("u@example.com", "u", "pw", "main"), vpnUser("v@example.com", "v", "pw", "main")})
+
+	a.fake.push(connectEvent("1", "u", "pw")...)
+	a.fake.waitFor(t, func() bool { return hasCommand(a.fake.commandLog(), "client-auth 1 0") }, "connect")
+	a.fake.push(establishedEvent("1")...)
+	a.fake.waitFor(t, func() bool { return a.b.sessionsOf("u@example.com") == 1 }, "online")
+
+	if err := a.b.SyncUsers(ctx, []*common.User{
+		vpnUser("u@example.com", "u", "pw"), // limited: no instance any more
+		vpnUser("v@example.com", "v", "pw", "main"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if a.b.auth.Contains("u") {
+		t.Error("a user with no inbounds survived a full sync and can still authenticate")
+	}
+	if !a.b.auth.Contains("v") {
+		t.Error("the user on the instance was dropped by the full sync")
+	}
+	a.fake.waitFor(t, func() bool { return hasCommand(a.fake.commandLog(), "client-kill 1") }, "client-kill")
+}
+
 // A session the kill missed is refused at its next renegotiation.
 func TestRemovedUserIsRefusedAtReauthEvenIfTheKillWasMissed(t *testing.T) {
 	a := newAssembled(t)
@@ -164,6 +193,32 @@ func TestRemovedUserIsRefusedAtReauthEvenIfTheKillWasMissed(t *testing.T) {
 	if hasCommand(a.fake.commandLog(), "client-auth 1 1") {
 		t.Fatal("a removed user was accepted at renegotiation")
 	}
+}
+
+// A session that outlives a management reconnect is still cut when its user
+// is removed afterwards. OpenVPN does not replay CONNECT for it on the new
+// connection, so the node must remember it across the reconnect; relying on
+// the next renegotiation leaves a limited user online for up to reneg-sec.
+func TestRemovalAfterAManagementReconnectKillsTheParkedSession(t *testing.T) {
+	a := newAssembled(t)
+	ctx := context.Background()
+	if err := a.b.UpdateUsers(ctx, []*common.User{vpnUser("u@example.com", "u", "pw", "main")}); err != nil {
+		t.Fatal(err)
+	}
+	a.fake.push(connectEvent("1", "u", "pw")...)
+	a.fake.waitFor(t, func() bool { return hasCommand(a.fake.commandLog(), "client-auth 1 0") }, "connect")
+	a.fake.push(establishedEvent("1")...)
+	a.fake.waitFor(t, func() bool { return a.b.sessionsOf("u@example.com") == 1 }, "online")
+
+	// The management socket blips. OpenVPN keeps the session; the node reconnects.
+	a.fake.dropAll()
+	c := a.b.instances[0].managementClient()
+	a.fake.waitFor(t, func() bool { return c.dialAttempts() >= 2 && c.Connected() }, "reconnected")
+
+	if err := a.b.UpdateUsers(ctx, []*common.User{vpnUser("u@example.com", "", "")}); err != nil {
+		t.Fatal(err)
+	}
+	a.fake.waitFor(t, func() bool { return hasCommand(a.fake.commandLog(), "client-kill 1") }, "client-kill of the parked session")
 }
 
 // Restart under concurrency: no panic, no deadlock, and the backend comes

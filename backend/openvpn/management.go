@@ -77,15 +77,16 @@ type commandResult struct {
 }
 
 // session is one client connection as the management interface sees it.
-// counted is the session's latest cumulative counters. A live session adds
-// its counters to the user's total on read; a finished one is folded in.
+// counted is the session's latest cumulative counters; settled is the part
+// of them already folded into the user's total. OpenVPN's counters keep
+// running across a management reconnect, so a parked session resumes from
+// its counted values and only the growth after that point is billed.
 type session struct {
 	username string
 	email    string
 	counted  traffic
-}
-
-// clientEvent accumulates one CLIENT notification and its ENV block.
+	settled  traffic
+} // clientEvent accumulates one CLIENT notification and its ENV block.
 type clientEvent struct {
 	kind string
 	cid  string
@@ -116,6 +117,10 @@ type managementClient struct {
 	// limit is per user. Nil means this client's sessions only.
 	sessionsOf func(email string) int
 
+	// authorized reports whether a username may connect right now. On every
+	// (re)connection the sessions whose user it no longer accepts are cut.
+	authorized func(username string) bool
+
 	stop chan struct{}
 	done chan struct{}
 	once sync.Once // makes Close idempotent
@@ -126,6 +131,11 @@ type managementClient struct {
 	event      *clientEvent
 	identified map[string]*session // passed authentication, by cid
 	online     map[string]*session // among them, reached ESTABLISHED
+	// parked holds the sessions a dropped management connection left behind.
+	// OpenVPN keeps them running and does not replay their CONNECT on the
+	// next connection, so they are remembered here: a byte count, a
+	// disconnect or a removal of their user still reaches them.
+	parked map[string]*session // by cid
 
 	mu sync.Mutex
 	// conn, commands and gone describe the current connection and are set
@@ -159,6 +169,7 @@ func newManagementClient(tag, socketPath, password string, auth authenticateFunc
 		done:        make(chan struct{}),
 		identified:  make(map[string]*session),
 		online:      make(map[string]*session),
+		parked:      make(map[string]*session),
 		totals:      make(map[string]traffic),
 		lastSeenIPs: make(map[string]map[string]int64),
 	}
@@ -221,7 +232,8 @@ func (m *managementClient) run(ready chan<- error) {
 		m.serve(conn, lines)
 
 		// The sessions this connection knew went with it: OpenVPN does not
-		// replay them on a new one. Their last counters are kept.
+		// replay them on a new one. They are parked so their user's removal,
+		// their byte counts and their disconnect still reach them.
 		m.forgetConnection()
 		if !m.sleep(backoff) {
 			return
@@ -377,13 +389,23 @@ func (m *managementClient) serve(conn net.Conn, lines <-chan string) {
 		close(gone)
 	}()
 
+	// A user removed while the interface was down, or whose kill was lost with
+	// the dropped connection, is cut now that its session is reachable again.
+	m.mu.Lock()
+	authorized := m.authorized
+	m.mu.Unlock()
+	if authorized != nil {
+		m.killUnauthorized(conn, authorized)
+	}
+
 	for {
 		select {
 		case <-m.stop:
 			return
 		case cmd := <-commands:
 			if cmd.disconnectRevoked != nil {
-				m.killUnauthorized(conn, cmd)
+				m.killUnauthorized(conn, cmd.disconnectRevoked)
+				cmd.result <- commandResult{}
 				continue
 			}
 			m.writeCommand(conn, cmd)
@@ -408,18 +430,30 @@ func (m *managementClient) writeCommand(conn net.Conn, cmd *command) {
 	}
 }
 
-// killUnauthorized ends every session whose username authorized no longer
-// accepts. Only run calls it: it reads the session maps and writes to the
-// socket. A kill that OpenVPN refuses (the session already ended) is not an
-// error. The authentication path reads the live store anyway, so a session
-// a kill misses is refused at its next renegotiation.
-func (m *managementClient) killUnauthorized(conn net.Conn, cmd *command) {
+// killUnauthorized ends every session, live or parked, whose username
+// authorized no longer accepts. Only run calls it. A kill that OpenVPN
+// refuses (the session already ended) is not an error. The authentication
+// path reads the live store anyway, so a session a kill misses is refused
+// at its next renegotiation.
+func (m *managementClient) killUnauthorized(conn net.Conn, authorized func(username string) bool) {
+	if authorized == nil {
+		return
+	}
 	type victim struct{ cid, username string }
 	var victims []victim
 	m.locked(func() {
 		for cid, s := range m.identified {
-			if !cmd.disconnectRevoked(s.username) {
+			if !authorized(s.username) {
 				victims = append(victims, victim{cid, s.username})
+			}
+		}
+		// A parked session is dropped here: nothing will report its end,
+		// and a later byte count for its id, refused above, belongs to a
+		// new session if OpenVPN reused the id.
+		for cid, s := range m.parked {
+			if !authorized(s.username) {
+				victims = append(victims, victim{cid, s.username})
+				delete(m.parked, cid)
 			}
 		}
 	})
@@ -427,7 +461,6 @@ func (m *managementClient) killUnauthorized(conn net.Conn, cmd *command) {
 		log.Printf("openvpn[%s]: disconnecting cid=%s: user %q was removed", m.tag, v.cid, v.username)
 		fmt.Fprintf(conn, "client-kill %s\n", v.cid)
 	}
-	cmd.result <- commandResult{}
 }
 
 // KillUnauthorized hands such a request to the connection goroutine and
@@ -521,7 +554,21 @@ func (m *managementClient) authenticateClient(conn net.Conn, ev *clientEvent) {
 		return
 	}
 
-	m.locked(func() { m.identified[ev.cid] = &session{username: username, email: email} })
+	m.locked(func() {
+		// A renegotiation of a parked session continues it. A fresh
+		// connection on a client id a parked session held is a new session:
+		// OpenVPN reused the id once the old one ended.
+		if s, parked := m.parked[ev.cid]; parked && ev.kind == "REAUTH" {
+			delete(m.parked, ev.cid)
+			m.identified[ev.cid] = s
+			return
+		}
+		if s, parked := m.parked[ev.cid]; parked {
+			m.finish(s)
+			delete(m.parked, ev.cid)
+		}
+		m.identified[ev.cid] = &session{username: username, email: email}
+	})
 	fmt.Fprintf(conn, "client-auth %s %s\nEND\n", ev.cid, ev.kid)
 }
 
@@ -543,15 +590,20 @@ func (m *managementClient) clientEstablished(ev *clientEvent) {
 }
 
 // clientDisconnected folds the session's final counters, which OpenVPN
-// reports in the DISCONNECT environment, into the user's total.
+// reports in the DISCONNECT environment, into the user's total. The session
+// may be one a management reconnect parked.
 func (m *managementClient) clientDisconnected(ev *clientEvent) {
 	m.locked(func() {
 		s, known := m.identified[ev.cid]
 		if !known {
-			return
+			if s, known = m.parked[ev.cid]; !known {
+				return
+			}
+			delete(m.parked, ev.cid)
+		} else {
+			delete(m.identified, ev.cid)
+			delete(m.online, ev.cid)
 		}
-		delete(m.identified, ev.cid)
-		delete(m.online, ev.cid)
 		m.advance(s, traffic{Uplink: parseUint(ev.env["bytes_sent"]), Downlink: parseUint(ev.env["bytes_received"])})
 		m.finish(s)
 	})
@@ -565,14 +617,14 @@ func (m *managementClient) advance(s *session, current traffic) {
 	}
 }
 
-// finish folds a session's counters into its user's total, once.
-// Called with mu held.
+// finish folds the part of a session's counters not yet in its user's
+// total. Called with mu held.
 func (m *managementClient) finish(s *session) {
 	t := m.totals[s.email]
-	t.Uplink += s.counted.Uplink
-	t.Downlink += s.counted.Downlink
+	t.Uplink += s.counted.Uplink - s.settled.Uplink
+	t.Downlink += s.counted.Downlink - s.settled.Downlink
 	m.totals[s.email] = t
-	s.counted = traffic{}
+	s.settled = s.counted
 }
 
 func clientRealIP(env map[string]string) string {
@@ -602,6 +654,8 @@ func (m *managementClient) handleByteCount(line string) {
 	}
 	m.locked(func() {
 		if s, known := m.identified[fields[0]]; known {
+			m.advance(s, traffic{Uplink: out, Downlink: in})
+		} else if s, parked := m.parked[fields[0]]; parked {
 			m.advance(s, traffic{Uplink: out, Downlink: in})
 		}
 	})
@@ -638,8 +692,12 @@ func (m *managementClient) forgetConnection() {
 		m.commands = nil
 		m.gone = nil
 		m.connected = false
-		for _, s := range m.identified {
+		// What these sessions counted so far is folded in; from here their
+		// byte counts continue from the same cumulative values, so the next
+		// sample after the reconnect is the growth over this point.
+		for cid, s := range m.identified {
 			m.finish(s)
+			m.parked[cid] = s
 		}
 		m.identified = make(map[string]*session)
 		m.online = make(map[string]*session)
@@ -772,6 +830,14 @@ func (m *managementClient) SetSessionCounter(f func(email string) int) {
 	m.sessionsOf = f
 }
 
+// SetAuthorizer tells the client how to tell a username it may still serve,
+// so a reconnection can cut the sessions of a user removed meanwhile.
+func (m *managementClient) SetAuthorizer(f func(username string) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.authorized = f
+}
+
 // OnlineUserCount is how many sessions the user holds.
 func (m *managementClient) OnlineUserCount(email string) int {
 	m.mu.Lock()
@@ -789,7 +855,9 @@ func (m *managementClient) UserStats(email string) traffic {
 	return m.AllUserStats()[email]
 }
 
-// AllUserStats is the traffic accounted for every user this client saw.
+// AllUserStats is the traffic accounted for every user this client saw: its
+// finished sessions plus what its live and parked sessions reported since
+// they were last folded in.
 func (m *managementClient) AllUserStats() map[string]traffic {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -797,11 +865,17 @@ func (m *managementClient) AllUserStats() map[string]traffic {
 	for email, t := range m.totals {
 		out[email] = t
 	}
-	for _, s := range m.identified {
+	addUnsettled := func(s *session) {
 		t := out[s.email]
-		t.Uplink += s.counted.Uplink
-		t.Downlink += s.counted.Downlink
+		t.Uplink += s.counted.Uplink - s.settled.Uplink
+		t.Downlink += s.counted.Downlink - s.settled.Downlink
 		out[s.email] = t
+	}
+	for _, s := range m.identified {
+		addUnsettled(s)
+	}
+	for _, s := range m.parked {
+		addUnsettled(s)
 	}
 	return out
 }
