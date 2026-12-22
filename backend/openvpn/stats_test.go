@@ -18,6 +18,62 @@ func wiredStats(t *testing.T, f *fakeManagement) (*statsSampler, *managementClie
 	return newStatsSampler(), c
 }
 
+// The panel polls a node with two jobs that both reset what they read: the
+// users' traffic every 10 s and the node's total every 30 s. The node total
+// must come from its own counters, so neither read takes the other's bytes.
+func TestNodeTotalAndUserTrafficDoNotDrainEachOther(t *testing.T) {
+	f := newFakeManagement(t, "s3cret")
+	sampler, c := wiredStats(t, f)
+
+	onlineSession(t, f, c, "1", "alice", "pw-a", 100, 200)
+	onlineSession(t, f, c, "2", "bob", "pw-b", 300, 400)
+	// The node total is one row per direction, named after the instance. Like
+	// every interface counter, the first read only sets its baseline.
+	sampler.sample(c)
+	assertTraffic(t, sampler.nodesStats(true), map[string]traffic{})
+
+	// alice and bob move 50/60 and 70/80 more.
+	f.push(">BYTECOUNT_CLI:1,150,260")
+	f.push(">BYTECOUNT_CLI:2,370,480")
+	f.waitFor(t, func() bool {
+		return c.UserStats(emailOf("alice")).Downlink == 150 && c.UserStats(emailOf("bob")).Downlink == 370
+	}, "byte counts")
+	sampler.sample(c)
+	node := sampler.nodesStats(true)
+	got := statTraffic(t, node)
+	if len(got) != 1 {
+		t.Fatalf("node total = %d rows (%v), want one", len(got), got)
+	}
+	for _, s := range node.GetStats() {
+		if s.GetName() != c.tag || s.GetLink() != c.tag {
+			t.Errorf("node total row is %+v, want name and link %q", s, c.tag)
+		}
+	}
+	if got[c.tag] != (traffic{Uplink: 140, Downlink: 120}) {
+		t.Errorf("node total = %v, want {140 120}", got[c.tag])
+	}
+
+	// The users' read still sees every byte: the node read took none of them.
+	assertTraffic(t, sampler.usersStats(context.Background(), true), map[string]traffic{
+		emailOf("alice"): {Uplink: 260, Downlink: 150},
+		emailOf("bob"):   {Uplink: 480, Downlink: 370},
+	})
+
+	// And a users' read takes nothing from the next node read either.
+	f.push(">BYTECOUNT_CLI:1,160,270")
+	f.waitFor(t, func() bool { return c.UserStats(emailOf("alice")).Downlink == 160 }, "alice's byte count")
+	sampler.sample(c)
+	assertTraffic(t, sampler.usersStats(context.Background(), true), map[string]traffic{
+		emailOf("alice"): {Uplink: 10, Downlink: 10},
+	})
+	sampler.sample(c)
+	got = statTraffic(t, sampler.nodesStats(true))
+	if got[c.tag] != (traffic{Uplink: 10, Downlink: 10}) {
+		t.Errorf("second node total = %v, want {10 10}", got[c.tag])
+	}
+	assertTraffic(t, sampler.nodesStats(true), map[string]traffic{})
+}
+
 func statTraffic(t *testing.T, resp *common.StatResponse) map[string]traffic {
 	t.Helper()
 	got := make(map[string]traffic)

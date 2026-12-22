@@ -149,9 +149,9 @@ func (b *OpenVPN) GetStats(ctx context.Context, request *common.StatRequest) (*c
 	case common.StatType_UsersStat:
 		return b.sampler.usersStats(ctx, request.GetReset_()), nil
 	case common.StatType_Outbounds, common.StatType_Outbound, common.StatType_Inbounds, common.StatType_Inbound:
-		// OpenVPN has no outbounds of its own; the node total is the users'
-		// traffic, reported here the same way for every one of these types.
-		return b.sampler.usersStats(ctx, request.GetReset_()), nil
+		// OpenVPN has no outbounds of its own: each instance is both. The
+		// node total comes from its own counters, apart from the users'.
+		return b.sampler.nodesStats(request.GetReset_()), nil
 	default:
 		return nil, errors.New("unsupported openvpn stat type")
 	}
