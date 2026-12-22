@@ -420,3 +420,63 @@ func TestTwoManagementReconnectsWithoutAByteCountBillTheSessionOnce(t *testing.T
 	})
 	assertTraffic(t, read(), map[string]traffic{})
 }
+
+// A two-instance core (tcp + udp), as the client runs. The user is active on
+// one instance with large counters and holds a fresh session, no bytes yet,
+// on the other. Both feed the same tracker, so the counters must be kept per
+// instance: a zero from the second instance is not a reset of the first, and
+// every byte is billed once to the user and once to the node.
+func TestTwoInstancesKeepTheirCountersApart(t *testing.T) {
+	f0 := newFakeManagement(t, "s3cret")
+	f1 := newFakeManagement(t, "s3cret")
+	c0, _ := newTestClient(t, f0)
+	c1, _ := newTestClient(t, f1)
+	c0.tag, c1.tag = "tcp", "udp" // newTestClient gives every client the same tag
+	t.Cleanup(c0.Close)
+	t.Cleanup(c1.Close)
+	connectOrFail(t, c0)
+	connectOrFail(t, c1)
+	sampler := newStatsSampler()
+	b := &OpenVPN{auth: newAuthStore(), sampler: sampler, instances: []*instance{
+		{cfg: &InstanceConfig{Tag: "tcp"}, management: c0},
+		{cfg: &InstanceConfig{Tag: "udp"}, management: c1},
+	}}
+	b.mu.Lock()
+	b.running = true
+	b.mu.Unlock()
+	poll := func(typ common.StatType) int64 {
+		r, err := b.GetStats(context.Background(), &common.StatRequest{Type: typ, Reset_: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int64
+		for _, s := range r.GetStats() {
+			n += s.GetValue()
+		}
+		return n
+	}
+
+	// The node counter's first read only sets its baseline, as every interface counter.
+	_ = poll(common.StatType_Outbounds)
+
+	// 6 GB down / 4 GB up on tcp; a byte-less session on udp.
+	onlineSession(t, f0, c0, "1", "alice", "pw-a", 6_000_000_000, 4_000_000_000)
+	f1.push(connectEvent("1", "alice", "pw-a")...)
+	f1.push(establishedEvent("1")...)
+	f1.waitFor(t, func() bool { return c1.OnlineUserCount(emailOf("alice")) == 1 }, "session on udp")
+
+	var userJob, nodeJob int64
+	for range 6 {
+		userJob += poll(common.StatType_UsersStat)
+		nodeJob += poll(common.StatType_Outbounds)
+	}
+	// Then the udp session moves 1 GB too: 11 GB real in all.
+	f1.push(">BYTECOUNT_CLI:1,600000000,400000000")
+	f1.waitFor(t, func() bool { return c1.UserStats(emailOf("alice")).Downlink == 600000000 }, "udp byte count")
+	userJob += poll(common.StatType_UsersStat)
+	nodeJob += poll(common.StatType_Outbounds)
+
+	if userJob != 11_000_000_000 || nodeJob != 11_000_000_000 {
+		t.Errorf("misbilled: want user=11e9 node=11e9, got user=%d node=%d", userJob, nodeJob)
+	}
+}
