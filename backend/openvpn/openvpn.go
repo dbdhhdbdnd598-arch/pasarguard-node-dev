@@ -91,6 +91,9 @@ type instance struct {
 	// replacing it. The rest is written under OpenVPN.syncMu only.
 	mu         sync.Mutex
 	management *managementClient
+	// retire hands a client about to be closed to the backend, so its last
+	// counters are still sampled. Set by the backend; nil closes only.
+	retire func(*managementClient)
 
 	hostRouting func() // removes this instance's nft rules; nil when none
 	process     *osProcess
@@ -162,6 +165,7 @@ func New(ctx context.Context, cfg *config.Config, ovConfig *Config, users []*com
 			return nil, err
 		}
 		i.dev = devices[idx]
+		i.retire = b.sampler.retire
 		b.instances = append(b.instances, i)
 	}
 
@@ -277,6 +281,7 @@ func (b *OpenVPN) startInstance(ctx context.Context, inst *instance) error {
 
 	management := newManagementClient(inst.cfg.Tag, inst.socketPath, inst.password, b.auth.authenticate, managementBackoff{})
 	management.SetSessionCounter(b.sessionsOf)
+	management.SetAuthorizer(b.auth.Contains)
 	// Bound the wait even for a caller with no deadline (the supervisor's
 	// lifetime context), so an instance whose interface never comes up
 	// cannot hold the sync lock forever. A process that exits ends the wait
@@ -419,10 +424,12 @@ func (b *OpenVPN) Shutdown() {
 }
 
 // stop ends the instance's management client and process, and removes its
-// nft rules. Idempotent.
+// nft rules. The client's last counters are handed to the sampler first: a
+// closed client is sampled once more, so a session open across a restart
+// is billed to its last byte. Idempotent.
 func (inst *instance) stop() {
 	if c := inst.managementClient(); c != nil {
-		c.Close()
+		inst.retireManagement(c)
 		inst.setManagement(nil)
 	}
 	if inst.hostRouting != nil {
@@ -433,6 +440,16 @@ func (inst *instance) stop() {
 		inst.process.stop()
 		inst.process = nil
 	}
+}
+
+// retireManagement closes a client after telling the backend to keep
+// sampling it. The backend installs it; an instance assembled without one
+// (the tests) simply closes the client.
+func (inst *instance) retireManagement(c *managementClient) {
+	if inst.retire != nil {
+		inst.retire(c)
+	}
+	c.Close()
 }
 
 // removeFiles deletes the config, the management password and the socket,
@@ -481,8 +498,10 @@ func (b *OpenVPN) supervise() {
 	}
 }
 
-// sampleUsage feeds every instance's counters into the shared tracker.
+// sampleUsage feeds every instance's counters into the shared tracker, and
+// first those of the clients a restart closed since the last sample.
 func (b *OpenVPN) sampleUsage() {
+	b.sampler.sampleRetired()
 	b.mu.RLock()
 	instances := slices.Clone(b.instances)
 	b.mu.RUnlock()

@@ -16,10 +16,28 @@ const statsLink = "openvpn"
 // poll reports and keeps a removed user's traffic until it was reported.
 type statsSampler struct {
 	tracker *stats.Tracker
+	// retired holds clients closed by a restart or shutdown whose last
+	// counters were not sampled yet. Each is sampled once and dropped.
+	retired []*managementClient
 }
 
 func newStatsSampler() *statsSampler {
 	return &statsSampler{tracker: stats.New()}
+}
+
+// retire takes a client that is about to close: its final counters are
+// sampled before it is forgotten.
+func (s *statsSampler) retire(c *managementClient) {
+	s.retired = append(s.retired, c)
+}
+
+// sampleRetired samples every client a restart closed. Called from
+// sampleUsage before the live ones.
+func (s *statsSampler) sampleRetired() {
+	for _, c := range s.retired {
+		s.sample(c)
+	}
+	s.retired = nil
 }
 
 // sample records every user's cumulative counters. Rx is what the node
