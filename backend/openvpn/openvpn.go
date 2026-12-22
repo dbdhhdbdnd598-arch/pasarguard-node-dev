@@ -148,7 +148,7 @@ func New(ctx context.Context, cfg *config.Config, ovConfig *Config, users []*com
 
 	// The credentials go in before any instance starts, so a client that
 	// connects the moment the port opens is authenticated.
-	credentials, _ := credentialsFromUsers(users)
+	credentials, _ := credentialsFromUsers(users, tagsOf(ovConfig))
 	b.auth.Replace(credentials)
 
 	// Pick the tun devices once, before any instance starts: the directory

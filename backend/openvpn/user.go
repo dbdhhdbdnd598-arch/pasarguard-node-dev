@@ -104,11 +104,12 @@ func (s *authStore) authenticate(username, password string) (email string, maxCo
 const dummyCompareTarget = "0000000000000000000000000000000000000000000000000000000000000000"
 
 // credentialsFromUsers builds the credential set for the OpenVPN users in a
-// panel sync. A user counts when it carries the OpenVPN proxy and is enabled
-// on at least one instance; which instances it may use is decided per
-// instance by the backend, not here. A record that fails validation is
-// skipped and logged, so one bad user cannot fail a whole sync.
-func credentialsFromUsers(users []*common.User) (map[string]credential, map[string]string) {
+// panel sync. A user counts when it carries the OpenVPN proxy and names one
+// of the backend's instances among its inbounds; one the panel limited,
+// expired or disabled arrives with none and is left out. A record that
+// fails validation is skipped and logged, so one bad user cannot fail a
+// whole sync.
+func credentialsFromUsers(users []*common.User, onInstance map[string]struct{}) (map[string]credential, map[string]string) {
 	credentials := make(map[string]credential, len(users))
 	byEmail := make(map[string]string, len(users))
 	for _, user := range users {
@@ -117,6 +118,9 @@ func credentialsFromUsers(users []*common.User) (map[string]credential, map[stri
 			if user != nil {
 				logSkippedUser(user.GetEmail(), err)
 			}
+			continue
+		}
+		if !overlaps(user.GetInbounds(), onInstance) {
 			continue
 		}
 		credentials[username] = cred

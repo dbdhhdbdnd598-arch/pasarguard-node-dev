@@ -25,12 +25,14 @@ func (b *OpenVPN) SyncUser(ctx context.Context, user *common.User) error {
 	return b.UpdateUsers(ctx, []*common.User{user})
 }
 
-// SyncUsers replaces the whole user set.
+// SyncUsers replaces the whole user set. A user that names none of this
+// backend's instances is not in it: that is how a limited, expired or
+// disabled user arrives.
 func (b *OpenVPN) SyncUsers(ctx context.Context, users []*common.User) error {
 	if err := b.lock(ctx); err != nil {
 		return backend.RetryLater(err)
 	}
-	credentials, _ := credentialsFromUsers(users)
+	credentials, _ := credentialsFromUsers(users, b.tagSet())
 	b.applyCredentials(credentials)
 	b.syncMu.Unlock()
 	return nil
@@ -112,9 +114,13 @@ func (b *OpenVPN) lock(ctx context.Context) error {
 // tagSet is the configured instance tags, for testing whether a user's
 // inbounds name one of them.
 func (b *OpenVPN) tagSet() map[string]struct{} {
-	tags := make(map[string]struct{}, len(b.instances))
-	for _, inst := range b.instances {
-		tags[inst.cfg.Tag] = struct{}{}
+	return tagsOf(b.config)
+}
+
+func tagsOf(c *Config) map[string]struct{} {
+	tags := make(map[string]struct{}, len(c.Instances))
+	for _, inst := range c.Instances {
+		tags[inst.Tag] = struct{}{}
 	}
 	return tags
 }
