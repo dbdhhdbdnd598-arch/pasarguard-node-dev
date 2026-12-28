@@ -55,8 +55,29 @@ for a in "\$@"; do [ "\$prev" = "-o" ] && out="\$a"; prev="\$a"; done
 case "\$*" in
   */pasarguard.sh) cp "$ROOT/work/fake-official.sh" "\$out" ;;
   */pasarguard-command.sh) cp "$WRAPPER" "\$out" ;;
+  *get.docker.com*) echo "get-docker" >> "$WORK/curl.log"; cp "$WORK/fake-get-docker.sh" "\$out"; exit 0 ;;
   *) exit 22 ;;
 esac
+EOF
+cat > "$WORK/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "systemctl \$*" >> "$WORK/systemctl.log"; exit 0
+EOF
+# apt's lock looks busy twice, as unattended-upgrades leaves it on a fresh box, then free
+cat > "$WORK/bin/fuser" <<EOF
+#!/usr/bin/env bash
+n=\$(( \$(cat "$WORK/fuser.count" 2>/dev/null || echo 0) + 1 )); echo "\$n" > "$WORK/fuser.count"
+[ "\$n" -le 2 ] && exit 0 || exit 1
+EOF
+# what get.docker.com leaves behind on a real box: the docker command
+cat > "$WORK/fake-get-docker.sh" <<EOF
+#!/usr/bin/env bash
+cat > "$WORK/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+echo "docker \$*" >> "$WORK/docker.log"
+exit 0
+DOCKER
+chmod 755 "$WORK/bin/docker"
 EOF
 cat > "$WORK/bin/docker" <<EOF
 #!/usr/bin/env bash
@@ -106,6 +127,7 @@ sed \
   -e "s#^PG_SCRIPT_SHA256=.*#PG_SCRIPT_SHA256=$FAKE_SHA#" \
   -e "s#^WRAPPER_SHA256=.*#WRAPPER_SHA256=$WRAP_SHA#" \
   -e "s#^APP_DIR_DEFAULT=.*#APP_DIR_DEFAULT=$ROOT/opt/pasarguard#" \
+  -e "s#^APT_LOCKS=.*#APT_LOCKS=$ROOT/var/lib/dpkg/lock-frontend#" \
   -e "s#^  \[ \"\$(id -u)\" -eq 0 \] || die \"run this as root (sudo)\"#  :#" \
   "$INSTALLER" > "$WORK/installer.sh"
 
@@ -170,7 +192,25 @@ printf 'services:\n  pasarguard:\n    image: pasarguard/panel:latest\n' > "$ROOT
 run "$ROOT/usr/local/bin/pasarguard" fail-cmd >/dev/null 2>&1
 grep -q "pasarguard/panel:latest" <(compose) && ok "a failed command does not touch the compose file" || fail "a failed command changed the compose file"
 
-echo "=== 5. a tampered download is refused ==="
+echo "=== 5. a fresh server without docker ==="
+# The installer has to install docker itself before it can pull the image. It used to die on an unset
+# variable in that branch, so the one-line install command never worked on a clean box. The sandbox
+# has docker itself, so this runs on a PATH that holds only the tools a clean box has.
+CLEAN="$WORK/clean-bin"; mkdir -p "$CLEAN"
+for t in bash sh curl systemctl fuser sleep seq apt-get install sed mktemp sha256sum id printf env grep cat chmod rm cp mkdir trap; do
+  p=$(command -v "$t" 2>/dev/null) && ln -sf "$p" "$CLEAN/$t"
+done
+mv "$WORK/bin/docker" "$WORK/docker-stub"
+PATH="$WORK/bin:$CLEAN" bash "$WORK/installer.sh" install > "$WORK/nodocker.log" 2>&1; rc=$?
+mv "$WORK/docker-stub" "$WORK/bin/docker"
+[ "$rc" -eq 0 ] && ok "installer exited 0 on a box without docker" || fail "installer exited $rc without docker: $(tail -2 "$WORK/nodocker.log")"
+grep -q "unbound variable" "$WORK/nodocker.log" && fail "installer died on an unbound variable" || ok "no unbound variable"
+grep -q "get-docker" "$WORK/curl.log" && ok "docker was installed from get.docker.com" || fail "docker was not installed"
+grep -q "enable --now docker" "$WORK/systemctl.log" && ok "docker was enabled and started" || fail "docker was not enabled"
+grep -q "handing over to the official installer" "$WORK/nodocker.log" && ok "reached the official installer" || fail "never reached the official installer"
+[ "$(cat "$WORK/fuser.count" 2>/dev/null || echo 0)" -ge 3 ] && ok "waited for the apt lock until it was free" || fail "did not wait for the apt lock"
+
+echo "=== 6. a tampered download is refused ==="
 sed "s#^PG_SCRIPT_SHA256=.*#PG_SCRIPT_SHA256=0000000000000000000000000000000000000000000000000000000000000000#" "$WORK/installer.sh" > "$WORK/installer-bad.sh"
 run "$WORK/installer-bad.sh" install >/dev/null 2>&1; rc=$?
 [ "$rc" -ne 0 ] && ok "official script with a wrong checksum is refused (exit $rc)" || fail "a wrong checksum was accepted"

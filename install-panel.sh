@@ -26,6 +26,8 @@ set -euo pipefail
 
 PANEL_IMAGE="${PANEL_IMAGE:-ghcr.io/dbdhhdbdnd598-arch/pasarguard-panel-dev:main}"
 APP_DIR_DEFAULT="${APP_DIR_DEFAULT:-/opt/pasarguard}"
+# apt's lock files, consulted only while waiting for a busy package manager on a fresh box
+APT_LOCKS="${APT_LOCKS:-/var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock}"
 PG_SCRIPT_COMMIT="${PG_SCRIPT_COMMIT:-95845c7638dd02f59cbc88443424cf56f428c071}"
 PG_SCRIPT_SHA256="${PG_SCRIPT_SHA256:-8125699258ba272b1fce5915c0f18f593fe1734a9961f2fad3579af3a8969743}"
 OFFICIAL_URL="https://raw.githubusercontent.com/PasarGuard/scripts/${PG_SCRIPT_COMMIT}/pasarguard.sh"
@@ -77,11 +79,21 @@ main() {
   fetch "$OFFICIAL_URL" "$TMP_DIR/pasarguard.sh" "$PG_SCRIPT_SHA256"
   fetch "$WRAPPER_URL" "$TMP_DIR/pasarguard-command.sh" "$WRAPPER_SHA256"
 
-  # docker is needed to load the image; the official installer would install it later, so do it now if missing
+  # docker is needed to load the image; the official installer would install it later, so do it now if missing.
+  # On a fresh Ubuntu box unattended-upgrades holds the dpkg lock for the first minute or two, so wait for it
+  # rather than letting get.docker.com fail on the lock; surface its output if it still fails.
   if ! command -v docker >/dev/null 2>&1; then
     log "installing docker"
-    "$OFFICIAL" --help >/dev/null 2>&1 || true
-    curl -fsSL https://get.docker.com | sh >/dev/null 2>&1 || die "could not install docker automatically; install it and re-run"
+    if command -v apt-get >/dev/null 2>&1; then
+      log "waiting for apt/dpkg if busy"
+      for _ in $(seq 1 90); do
+        # shellcheck disable=SC2086  # a list of paths
+        fuser $APT_LOCKS >/dev/null 2>&1 || break
+        sleep 2
+      done
+    fi
+    curl -fsSL https://get.docker.com -o "$TMP_DIR/get-docker.sh" || die "could not download get.docker.com"
+    sh "$TMP_DIR/get-docker.sh" >/dev/null || die "could not install docker automatically; install it and re-run"
     systemctl enable --now docker >/dev/null 2>&1 || true
   fi
   install -d -m 755 "$LIB_DIR"
