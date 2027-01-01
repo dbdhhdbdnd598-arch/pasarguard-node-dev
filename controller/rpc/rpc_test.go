@@ -463,6 +463,10 @@ func TestGRPC_KeepAliveTimeout(t *testing.T) {
 // admin is left to guess between a bad config, a missing tun device and a
 // read-only /tmp.
 func TestGRPC_StartRefusalCarriesTheReason(t *testing.T) {
+	// A refused Start stops the backend that was running (TestMain's xray) before it reads the new config,
+	// and every other test in this package uses that backend. Put it back whatever happens here.
+	defer restartSharedXrayBackend(t)
+
 	ctx, cancel := context.WithTimeout(sharedTestCtx.ctxWithSession, 5*time.Second)
 	defer cancel()
 	_, err := sharedTestCtx.client.Start(ctx, &common.Backend{
@@ -481,6 +485,26 @@ func TestGRPC_StartRefusalCarriesTheReason(t *testing.T) {
 	}
 	if !strings.Contains(st.Message(), "instance") {
 		t.Errorf("the status message does not say why; got %q", st.Message())
+	}
+}
+
+// restartSharedXrayBackend starts the backend TestMain started, for the tests that run after one that
+// stopped it. It fails the test rather than leaving the package's shared backend down.
+func restartSharedXrayBackend(t *testing.T) {
+	t.Helper()
+	configFile, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read the shared backend's config: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(sharedTestCtx.ctxWithSession, 30*time.Second)
+	defer cancel()
+	_, err = sharedTestCtx.client.Start(ctx, &common.Backend{
+		Type:      common.BackendType_XRAY,
+		Config:    string(configFile),
+		KeepAlive: 10,
+	})
+	if err != nil {
+		t.Fatalf("put the shared xray backend back: %v", err)
 	}
 }
 
