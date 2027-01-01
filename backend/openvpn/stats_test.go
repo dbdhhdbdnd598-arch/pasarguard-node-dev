@@ -74,6 +74,34 @@ func TestNodeTotalAndUserTrafficDoNotDrainEachOther(t *testing.T) {
 	assertTraffic(t, sampler.nodesStats(true), map[string]traffic{})
 }
 
+// TestThePanelSeesUplinkAsWhatTheUserSent pins the direction on the wire to the panel. OpenVPN reports
+// ">BYTECOUNT_CLI:cid,BYTES_IN,BYTES_OUT": BYTES_IN is what the server received from the client. The panel
+// shows that as the user's uplink and BYTES_OUT as the downlink, which is also how the shared tracker
+// reads every backend (an interface's rx is the uplink).
+func TestThePanelSeesUplinkAsWhatTheUserSent(t *testing.T) {
+	f := newFakeManagement(t, "s3cret")
+	sampler, c := wiredStats(t, f)
+
+	f.push(connectEvent("1", "alice", "pw-a")...)
+	f.waitFor(t, func() bool { return hasCommand(f.commandLog(), "client-auth 1 0") }, "connect 1")
+	f.push(establishedEvent("1")...)
+	f.push(">BYTECOUNT_CLI:1,1000,7") // the user sent 1000 bytes and received 7
+	f.waitFor(t, func() bool { return c.UserStats(emailOf("alice")).Downlink == 1000 }, "bytecount")
+	sampler.sample(c)
+
+	reported := map[string]int64{}
+	for _, s := range sampler.usersStats(context.Background(), true).GetStats() {
+		reported[s.GetType()] += s.GetValue()
+	}
+	if reported["uplink"] != 1000 || reported["downlink"] != 7 {
+		t.Fatalf("a user who sent 1000 and received 7 is reported as uplink=%d downlink=%d", reported["uplink"], reported["downlink"])
+	}
+}
+
+// statTraffic reads a report the way this package names traffic (Uplink is what the server sent), so
+// the expectations below can keep comparing against the counters the tests feed in. The report itself
+// is the user's: its uplink is what the user sent, which is the server's Downlink here. That the two
+// line up is what TestThePanelSeesUplinkAsWhatTheUserSent checks.
 func statTraffic(t *testing.T, resp *common.StatResponse) map[string]traffic {
 	t.Helper()
 	got := make(map[string]traffic)
@@ -81,9 +109,9 @@ func statTraffic(t *testing.T, resp *common.StatResponse) map[string]traffic {
 		v := got[s.GetName()]
 		switch s.GetType() {
 		case "uplink":
-			v.Uplink += uint64(s.GetValue())
-		case "downlink":
 			v.Downlink += uint64(s.GetValue())
+		case "downlink":
+			v.Uplink += uint64(s.GetValue())
 		default:
 			t.Errorf("unexpected stat type %q", s.GetType())
 		}

@@ -3,7 +3,9 @@
 package xray
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,9 +65,78 @@ func TestCoreRecordsStderrWhenXrayCrashes(t *testing.T) {
 			if !strings.Contains(line, "exit status 2") {
 				t.Fatalf("exit message = %q", line)
 			}
+			for _, line := range lines {
+				if _, err := time.Parse(logstream.TimeFormat, line[:min(len(line), len(logstream.TimeFormat))]); err != nil {
+					t.Errorf("no timestamp: %q", line)
+				}
+			}
 			return
 		case <-timeout:
 			t.Fatalf("no exit message; got:\n%s", strings.Join(lines, "\n"))
+		}
+	}
+}
+
+// With debug off the node log stays free of Xray's stderr until Xray crashes.
+func TestCoreLogsOnlyCrashOutputToNodeLog(t *testing.T) {
+	dir := t.TempDir()
+	executable := filepath.Join(dir, "xray")
+	script := "#!/bin/sh\ncat >/dev/null\necho 'ordinary warning' >&2\necho 'panic: boom' >&2\necho 'goroutine 1 [running]:' >&2\nexit 2\n"
+	if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	core := &Core{
+		executablePath: executable,
+		assetsPath:     dir,
+		configPath:     dir,
+		logs:           logstream.NewBuffer(100),
+		logPhase:       logPhaseRuntime,
+		startupLogSize: 200,
+		runtimeLogs:    newStartupLogRing(20),
+	}
+
+	cfg, err := NewConfig(`{"inbounds":[]}`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := core.logs.Subscribe(ctx)
+
+	var nodeLog bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&nodeLog)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	if err := core.Start(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var lines []string
+	timeout := time.After(10 * time.Second)
+	for exited := false; !exited; {
+		select {
+		case line := <-stream:
+			lines = append(lines, line)
+			exited = strings.Contains(line, "xray process exited unexpectedly")
+		case <-timeout:
+			t.Fatalf("no exit message; got:\n%s", strings.Join(lines, "\n"))
+		}
+	}
+	core.Stop()
+	log.SetOutput(previous)
+
+	if !strings.Contains(strings.Join(lines, "\n"), "ordinary warning") {
+		t.Fatalf("log stream lost a stderr line: %q", lines)
+	}
+	got := nodeLog.String()
+	if strings.Contains(got, "ordinary warning") {
+		t.Fatalf("node log has non-crash stderr:\n%s", got)
+	}
+	for _, want := range []string{"xray stderr: panic: boom", "xray stderr: goroutine 1 [running]:"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("node log misses %q:\n%s", want, got)
 		}
 	}
 }

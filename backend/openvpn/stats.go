@@ -55,9 +55,10 @@ func (s *statsSampler) sampleRetired() {
 }
 
 // sample records every user's cumulative counters, and the instance's total
-// over all of them. Rx is what the node received from the user and Tx what
-// it sent, the orientation of the shared tracker (downlink is the user's
-// download).
+// over all of them. The shared tracker reports what a node received as the
+// user's uplink and what it sent as the downlink. This package's traffic is
+// named from the server's side (Uplink is what it sent), so the two swap here:
+// what the server received from the user is Rx, which is the user's uplink.
 func (s *statsSampler) sample(c *managementClient) {
 	// One entry per instance and user: the instances' counters are
 	// independent, and a zero from one is not a reset of the other.
