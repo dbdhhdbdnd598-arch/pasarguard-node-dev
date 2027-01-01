@@ -98,12 +98,21 @@ func (c *Core) GenerateConfigFile(config []byte) error {
 	return err
 }
 
+var versionProbeTimeout = 30 * time.Second
+
 func (c *Core) refreshVersion() (string, error) {
-	cmd := exec.Command(c.executablePath, "version")
+	ctx, cancel := context.WithTimeout(context.Background(), versionProbeTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, c.executablePath, "version")
+	cmd.WaitDelay = time.Second
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := cmd.Run()
-	if err != nil {
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("xray version probe did not finish within %s: %w", versionProbeTimeout, ctx.Err())
+	}
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return "", err
 	}
 
@@ -268,13 +277,23 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 
 	// Both pipe readers hand their lines to the pump, which writes them to the log
 	// sinks from its own goroutine, so a stalled log file cannot block Xray's output.
-	logger := c.logger
+	batch := newLogBatch(c.logger)
+	flush := batch.flush
+	if !batch.enabled || batch.direct {
+		flush = nil // nothing is held back
+	}
+	// With debug off, only crash output reaches the node log. In debug mode the
+	// logger already prints every line.
+	crashed := false // only the pump goroutine uses it
 	pump := newLogPump(logPumpSize, func(line pumpedLine) {
 		if line.stderr {
-			log.Printf("xray stderr: %s", line.text)
+			crashed = crashed || isCrashOutput(line.text)
+			if crashed && !debugMode {
+				log.Printf("xray stderr: %s", line.text)
+			}
 		}
-		c.writePumpedLine(logger, generation, line)
-	})
+		c.writePumpedLine(batch, generation, line)
+	}, flush)
 
 	// Xray prints Go panics and fatal runtime errors to stderr. Without this
 	// they were discarded and a crash only showed up as an exit status.

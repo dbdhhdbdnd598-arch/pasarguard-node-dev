@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/config"
 	"github.com/pasarguard/node/controller"
@@ -136,6 +138,30 @@ func TestGRPC_GetBackendStats(t *testing.T) {
 	log.Println(backStats)
 }
 
+func TestGRPC_TestOutbounds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(sharedTestCtx.ctxWithSession, 5*time.Second)
+	defer cancel()
+
+	request := &common.OutboundTestRequest{
+		Outbounds: `[{"tag":"node","protocol":"vless","settings":{"address":"127.0.0.1","port":` + strconv.Itoa(servicePort) + `}}]`,
+		Tags:      []string{"node"},
+		Mode:      "tcp",
+		Url:       "https://example.com",
+	}
+	response, err := sharedTestCtx.client.TestOutbounds(ctx, request)
+	if err != nil {
+		t.Fatalf("Failed to test outbounds: %v", err)
+	}
+	if result := response.GetResults()[0]; !result.GetSuccess() || result.GetMode() != "tcp" {
+		t.Fatalf("Unexpected result: %v", result)
+	}
+
+	request.Mode = "ping"
+	if _, err := sharedTestCtx.client.TestOutbounds(ctx, request); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Unknown mode: err = %v, want InvalidArgument", err)
+	}
+}
+
 func TestGRPC_GetOutboundsStats(t *testing.T) {
 	ctx, cancel := context.WithTimeout(sharedTestCtx.ctxWithSession, 5*time.Second)
 	defer cancel()
@@ -227,7 +253,6 @@ func TestGRPC_SyncUsers(t *testing.T) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}
@@ -257,7 +282,6 @@ func TestGRPC_SyncUsers(t *testing.T) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}
@@ -309,7 +333,6 @@ func TestGRPC_SyncUsersChunked(t *testing.T) {
 				Proxies: &common.Proxy{
 					Shadowsocks: &common.Shadowsocks{
 						Password: "try a random string",
-						Method:   "aes-256-gcm",
 					},
 				},
 			},
@@ -458,5 +481,48 @@ func TestGRPC_StartRefusalCarriesTheReason(t *testing.T) {
 	}
 	if !strings.Contains(st.Message(), "instance") {
 		t.Errorf("the status message does not say why; got %q", st.Message())
+	}
+}
+
+type userStream struct {
+	grpc.ClientStreamingServer[common.User, common.Empty]
+	users []*common.User
+	done  bool
+}
+
+func (s *userStream) Context() context.Context { return sharedTestCtx.ctxWithSession }
+func (s *userStream) Recv() (*common.User, error) {
+	if len(s.users) == 0 {
+		s.done = true
+		return nil, io.EOF
+	}
+	user := s.users[0]
+	s.users = s.users[1:]
+	return user, nil
+}
+
+func TestSyncUserContinuesAfterInvalidUUID(t *testing.T) {
+	stream := &userStream{users: []*common.User{
+		{Email: "bad-uuid", Inbounds: []string{"VLESS TCP REALITY"}, Proxies: &common.Proxy{Vless: &common.Vless{Id: "bad"}}},
+		{Email: "revoke-next"},
+	}}
+	err := sharedTestCtx.service.(*Service).SyncUser(stream)
+	if status.Code(err) != codes.Internal || !stream.done {
+		t.Fatalf("expected validation failure after reading all users, got %v, finished=%v", err, stream.done)
+	}
+}
+
+func TestSyncUserContinuesAfterRemovalError(t *testing.T) {
+	stream := &userStream{users: []*common.User{{Email: "alice"}, {Email: "bob"}}}
+	var revoked string
+	err := syncUserStream(stream, func(_ context.Context, user *common.User) error {
+		if user.Email == "alice" {
+			return backend.UserRemovalError("unconfirmed removal")
+		}
+		revoked = user.Email
+		return nil
+	})
+	if status.Code(err) != codes.Internal || !stream.done || revoked != "bob" {
+		t.Fatalf("revoked %q, finished=%v, error=%v", revoked, stream.done, err)
 	}
 }

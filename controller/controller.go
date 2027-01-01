@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +23,7 @@ import (
 	"github.com/pasarguard/node/pkg/sysstats"
 )
 
-const NodeVersion = "0.5.7"
+const NodeVersion = "0.6.0"
 
 // keepAliveGrace is added to the configured keep-alive so a panel whose
 // health interval equals keep_alive does not trip the watchdog on jitter.
@@ -192,6 +193,7 @@ func (c *Controller) StartOrAttach(ctx context.Context, data *common.Backend) er
 				// Same config, backend healthy: this is a heartbeat. Just refresh.
 				log.Println("StartOrAttach: backend already running with same config, refreshing keep-alive.")
 				c.Connect(data.GetKeepAlive())
+				syncStartUsers(ctx, back, data)
 				return nil
 			}
 			// A backend can report started while it is broken (a WireGuard
@@ -203,6 +205,7 @@ func (c *Controller) StartOrAttach(ctx context.Context, data *common.Backend) er
 			c.activeData = data
 			c.mu.Unlock()
 			c.Connect(data.GetKeepAlive())
+			syncStartUsers(ctx, back, data)
 			return nil
 		} else {
 			// Config changed while core is running: panel is sending a new config.
@@ -224,6 +227,23 @@ func (c *Controller) StartOrAttach(ctx context.Context, data *common.Backend) er
 	}
 	c.Connect(data.GetKeepAlive())
 	return nil
+}
+
+// syncStartUsers applies the users of a Start to a backend that kept running. They can differ from what it
+// holds: updates get lost when the panel restarts, or while it cannot reach the node. The panel sends an
+// empty list when it delivers the users separately, so that changes nothing. A failure is only logged,
+// because the backend itself is fine and must not be restarted for it.
+func syncStartUsers(ctx context.Context, back backend.Backend, data *common.Backend) {
+	if len(data.GetUsers()) == 0 {
+		return
+	}
+	sync := back.SyncUsers
+	if live, ok := back.(backend.LiveUserSyncer); ok {
+		sync = live.SyncUsersLive
+	}
+	if err := sync(ctx, data.GetUsers()); err != nil {
+		log.Printf("StartOrAttach: could not apply all users to the running backend: %v", err)
+	}
 }
 
 // backendHealthy reports why a running backend cannot serve, or nil. It does not
@@ -279,7 +299,22 @@ func (c *Controller) abortStart() {
 	}
 }
 
+// StartBackend starts the requested backend. The caller gets the error, and the node's own log the reason.
 func (c *Controller) StartBackend(ctx context.Context, backend *common.Backend) error {
+	err := c.startBackend(ctx, backend)
+	if err != nil {
+		logStartError(err)
+	}
+	return err
+}
+
+// logStartError logs the first line only: an error can carry the recent log lines of the core.
+func logStartError(err error) {
+	reason, _, _ := strings.Cut(err.Error(), "\n")
+	log.Println("failed to start the backend:", reason)
+}
+
+func (c *Controller) startBackend(ctx context.Context, backend *common.Backend) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -388,8 +423,9 @@ func (c *Controller) recordSystemStats(ctx context.Context) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var sampler sysstats.Sampler
 	collect := func() {
-		stats, err := sysstats.GetSystemStats(ctx)
+		stats, err := sampler.Sample(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return

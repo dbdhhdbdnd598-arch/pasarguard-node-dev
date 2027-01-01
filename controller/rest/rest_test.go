@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -143,7 +144,6 @@ func TestMain(m *testing.M) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}
@@ -169,7 +169,6 @@ func TestMain(m *testing.M) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}
@@ -254,6 +253,22 @@ func TestREST_GetBackendStats(t *testing.T) {
 	fmt.Println(backendStats.String())
 }
 
+func TestREST_TestOutbounds(t *testing.T) {
+	request := &common.OutboundTestRequest{
+		Outbounds: `[{"tag":"node","protocol":"vless","settings":{"address":"127.0.0.1","port":` + strconv.Itoa(servicePort) + `}}]`,
+		Tags:      []string{"node"},
+		Mode:      "tcp",
+		Url:       "https://example.com",
+	}
+	var response common.OutboundTestResponse
+	if err := sharedTestCtx.createAuthenticatedRequest("POST", "/outbounds/test", request, &response); err != nil {
+		t.Fatalf("Test outbounds request failed: %v", err)
+	}
+	if result := response.GetResults()[0]; !result.GetSuccess() || result.GetMode() != "tcp" {
+		t.Fatalf("Unexpected result: %v", result)
+	}
+}
+
 func TestREST_SyncUser(t *testing.T) {
 	user := &common.User{
 		Email: "test_user1@example.com",
@@ -307,7 +322,6 @@ func TestREST_SyncUsersChunked(t *testing.T) {
 				Proxies: &common.Proxy{
 					Shadowsocks: &common.Shadowsocks{
 						Password: "try a random string",
-						Method:   "aes-256-gcm",
 					},
 				},
 			},
